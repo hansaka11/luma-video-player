@@ -1,13 +1,15 @@
 """The main window: wires the widgets, overlays and playback together, and owns the app's state."""
 
-import functools
 import locale
 import os
+import queue
 import sys
+import threading
 
 from PyQt5.QtCore import QEvent, QObject, QPoint, QSettings, QSize, Qt, QTimer, QUrl, pyqtSignal
 from PyQt5.QtGui import QColor, QDesktopServices, QKeySequence, QResizeEvent
 from PyQt5.QtWidgets import (
+    QAbstractButton,
     QApplication,
     QHBoxLayout,
     QLabel,
@@ -100,6 +102,8 @@ class MpvPlayerBackend(QObject):
 
     positionChanged = pyqtSignal(int)
     _position_pulse = pyqtSignal()    # mpv's thread -> the GUI thread: "a newer position is waiting"
+    _streamResolved = pyqtSignal(int, str, str, str, str)  # (gen, video_url, audio_url, title, user_agent)
+    _streamFailed = pyqtSignal(int, str)                   # (gen, fallback_page_url)
     durationChanged = pyqtSignal(int)
     stateChanged = pyqtSignal(int)
     mediaStatusChanged = pyqtSignal(int)
@@ -116,15 +120,22 @@ class MpvPlayerBackend(QObject):
                 % _MPV_IMPORT_ERR
             )
 
+        self._video_widget = video_widget
         self._state = self.StoppedState
         self._status = self.NoMedia
         self._path = ""
         self._active_file = False
+        self._stopped = False
         self._eof_reached = False
+        self._stopping = False
+        self._stream_gen = 0
+        self._pending_audio_url = ""
+        self._yt_quality = "1080"
         self._time_pos_sec = 0.0
         self._duration_sec = 0.0
         self._width = 0
         self._height = 0
+        self._tracks = []
         self._video_codec = ""
         self._audio_codec = ""
         self._sample_rate = 0
@@ -135,7 +146,9 @@ class MpvPlayerBackend(QObject):
         self._error_string = ""
         self._shutting_down = False
         self._pos_pending = False
-        self._position_pulse.connect(self._deliver_position)   # crosses threads as a queued call
+        self._position_pulse.connect(self._deliver_position)
+        self._streamResolved.connect(self._on_stream_resolved)
+        self._streamFailed.connect(self._on_stream_failed)
 
         wid = str(int(video_widget.winId()))
         ytdl_exe = find_ytdlp_executable()
@@ -145,6 +158,7 @@ class MpvPlayerBackend(QObject):
             hwdec="auto-safe",
             keep_open="yes",
             idle="yes",
+            force_window="yes",
             osc=False,
             osd_level=0,
             input_default_bindings=False,
@@ -158,24 +172,112 @@ class MpvPlayerBackend(QObject):
             mpv_opts["script_opts"] = f"ytdl_hook-ytdl_path={ytdl_exe}"
 
         self.mpv = mpv.MPV(**mpv_opts)
+        self._cmd_queue = queue.Queue()
+        self._cmd_thread = threading.Thread(
+            target=self._command_worker, name="luma-mpv-cmd", daemon=True
+        )
+        self._cmd_thread.start()
         self._register_observers()
+
+    def _enqueue_cmd(self, item):
+        if not self._shutting_down:
+            self._cmd_queue.put(item)
+
+    def _command_worker(self):
+        """Executes all mpv commands sequentially off the GUI thread so Win32 HWND never deadlocks."""
+        while not self._shutting_down:
+            try:
+                cmd = self._cmd_queue.get(timeout=0.25)
+            except queue.Empty:
+                continue
+
+            if cmd is None or self._shutting_down:
+                break
+
+            op = cmd[0]
+            try:
+                if op == "load":
+                    _, target_url, gen, user_agent = cmd
+                    if gen != self._stream_gen or not self._active_file:
+                        continue
+                    if user_agent:
+                        self.mpv.user_agent = user_agent
+                    self.mpv.mute = False
+                    self.mpv.pause = False
+                    self.mpv.loadfile(target_url, "replace")
+
+                elif op == "seek":
+                    _, sec, gen = cmd
+                    while True:
+                        try:
+                            nxt = self._cmd_queue.get_nowait()
+                        except queue.Empty:
+                            break
+                        if nxt is None:
+                            return
+                        if nxt[0] == "seek" and nxt[2] == gen:
+                            sec = nxt[1]
+                        else:
+                            self._cmd_queue.put(nxt)
+                            break
+                    if gen != self._stream_gen or not self._active_file:
+                        continue
+                    prec = "keyframes" if sec <= 0.05 else "exact"
+                    self.mpv.seek(sec, reference="absolute", precision=prec)
+
+                elif op == "pause":
+                    _, paused_val, gen = cmd
+                    if gen != self._stream_gen or not self._active_file:
+                        continue
+                    if not paused_val:
+                        self.mpv.mute = False
+                    self.mpv.pause = bool(paused_val)
+
+                elif op == "stop":
+                    _, unload, gen = cmd
+                    if gen != self._stream_gen:
+                        continue
+                    self.mpv.mute = True
+                    self.mpv.pause = True
+                    if not unload and self._active_file:
+                        self.mpv.seek(0.0, reference="absolute", precision="keyframes")
+
+                elif op == "yt_quality":
+                    _, vid_val, fmt_val = cmd
+                    self.mpv.vid = vid_val
+                    self.mpv.ytdl_format = fmt_val
+
+                elif op == "audio_add":
+                    _, audio_url, gen = cmd
+                    if gen != self._stream_gen or not self._active_file:
+                        continue
+                    self.mpv.command("audio-add", audio_url, "select")
+
+                elif op == "prop":
+                    _, prop_name, prop_val = cmd
+                    setattr(self.mpv, prop_name, prop_val)
+            except Exception:
+                pass
 
     def _register_observers(self):
         @self.mpv.property_observer("time-pos")
         def _on_time_pos(_name, value):
-            if self._shutting_down or value is None:
+            if (
+                self._shutting_down
+                or self._stopping
+                or self._stopped
+                or not self._active_file
+                or value is None
+            ):
                 return
             self._time_pos_sec = max(0.0, float(value))
-            # mpv reports once per video frame, from its own thread. Queue at most one wake-up for
-            # the GUI thread: if the interface is busy drawing, it then handles the newest position
-            # once instead of replaying a backlog of stale ones.
             if not self._pos_pending:
                 self._pos_pending = True
                 self._position_pulse.emit()
 
         @self.mpv.property_observer("duration")
         def _on_duration(_name, value):
-            if self._shutting_down or value is None:
+            if self._shutting_down or self._stopping or not self._active_file or value is None:
                 return
             sec = max(0.0, float(value))
             if sec > 0:
@@ -184,7 +286,13 @@ class MpvPlayerBackend(QObject):
 
         @self.mpv.property_observer("pause")
         def _on_pause(_name, paused):
-            if self._shutting_down or not self._active_file or self._eof_reached:
+            if (
+                self._shutting_down
+                or self._stopping
+                or self._stopped
+                or not self._active_file
+                or self._eof_reached
+            ):
                 return
             new_state = self.PausedState if paused else self.PlayingState
             if new_state != self._state:
@@ -193,7 +301,12 @@ class MpvPlayerBackend(QObject):
 
         @self.mpv.property_observer("eof-reached")
         def _on_eof(_name, reached):
-            if self._shutting_down or not self._active_file:
+            if (
+                self._shutting_down
+                or self._stopping
+                or self._stopped
+                or not self._active_file
+            ):
                 return
             if reached and not self._eof_reached:
                 self._eof_reached = True
@@ -204,7 +317,7 @@ class MpvPlayerBackend(QObject):
 
         @self.mpv.property_observer("width")
         def _on_width(_name, value):
-            if self._shutting_down or not value:
+            if self._shutting_down or self._stopping or not self._active_file or not value:
                 return
             w = int(value)
             if w > 0 and w != self._width:
@@ -215,7 +328,7 @@ class MpvPlayerBackend(QObject):
 
         @self.mpv.property_observer("height")
         def _on_height(_name, value):
-            if self._shutting_down or not value:
+            if self._shutting_down or self._stopping or not self._active_file or not value:
                 return
             h = int(value)
             if h > 0 and h != self._height:
@@ -224,10 +337,20 @@ class MpvPlayerBackend(QObject):
                     self.videoAvailableChanged.emit(not self.isAudioOnly())
                     self.metaDataChanged.emit()
 
+        @self.mpv.property_observer("track-list")
+        def _on_track_list(_name, tracks):
+            if self._shutting_down:
+                return
+            self._tracks = list(tracks) if tracks else []
+
         @self.mpv.event_callback("file-loaded")
         def _on_file_loaded(_event):
-            if self._shutting_down or not self._active_file:
+            if self._shutting_down or self._stopping or not self._active_file:
                 return
+            pending_audio = self._pending_audio_url
+            self._pending_audio_url = ""
+            if pending_audio:
+                self._enqueue_cmd(("audio_add", pending_audio, self._stream_gen))
             self._refresh_metadata()
             if self._duration_sec > 0:
                 self.durationChanged.emit(int(round(self._duration_sec * 1000.0)))
@@ -235,6 +358,8 @@ class MpvPlayerBackend(QObject):
             self.metaDataChanged.emit()
             self._status = self.BufferedMedia
             self.mediaStatusChanged.emit(self.BufferedMedia)
+            if self._stopped:
+                return
             try:
                 paused = bool(self.mpv.pause)
             except Exception:
@@ -245,7 +370,7 @@ class MpvPlayerBackend(QObject):
 
         @self.mpv.event_callback("end-file")
         def _on_end_file(event):
-            if self._shutting_down:
+            if self._shutting_down or self._stopping or not self._active_file:
                 return
             data = getattr(event, "data", None)
             reason = getattr(data, "reason", None) if data is not None else None
@@ -260,15 +385,17 @@ class MpvPlayerBackend(QObject):
                 self.stateChanged.emit(self.StoppedState)
 
     def _deliver_position(self):
-        self._pos_pending = False   # cleared first: a report that lands right now queues the next pulse
-        if self._shutting_down:
+        self._pos_pending = False
+        if self._shutting_down or self._stopping or self._stopped or not self._active_file:
             return
         self.positionChanged.emit(int(round(self._time_pos_sec * 1000.0)))
 
     def _refresh_metadata(self):
+        if not self._active_file or self._stopping:
+            return
         try:
             title = self.mpv.media_title
-            if title:
+            if title and not str(title).startswith("http"):
                 self._media_title = str(title)
         except Exception:
             pass
@@ -318,24 +445,22 @@ class MpvPlayerBackend(QObject):
     # ----------------------------------------------------------------- transport API
     def setYouTubeQuality(self, quality):
         q = str(quality or "1080").lower()
-        try:
-            if q == "audio":
-                self._force_audio_only = True
-                self.mpv.vid = "no"
-                self.mpv.ytdl_format = "bestaudio/best"
-            elif q == "best":
-                self._force_audio_only = False
-                self.mpv.vid = "auto"
-                self.mpv.ytdl_format = "bestvideo+bestaudio/best"
-            else:
+        self._yt_quality = q
+        if q == "audio":
+            self._force_audio_only = True
+            self._enqueue_cmd(("yt_quality", "no", "bestaudio/best"))
+        elif q == "best":
+            self._force_audio_only = False
+            self._enqueue_cmd(("yt_quality", "auto", "bestvideo+bestaudio/best"))
+        else:
+            try:
                 h = int(q)
-                self._force_audio_only = False
-                self.mpv.vid = "auto"
-                self.mpv.ytdl_format = (
-                    f"bestvideo[height<={h}]+bestaudio/best[height<={h}]/best"
-                )
-        except Exception:
-            pass
+            except (TypeError, ValueError):
+                h = 1080
+            self._force_audio_only = False
+            self._enqueue_cmd(
+                ("yt_quality", "auto", f"bestvideo[height<={h}]+bestaudio/best[height<={h}]/best")
+            )
 
     def setMedia(self, path):
         if hasattr(path, "isNull"):
@@ -353,20 +478,21 @@ class MpvPlayerBackend(QObject):
 
         if not path:
             self._path = ""
-            self.stop()
+            self.stop(unload=True)
             self._status = self.NoMedia
             self.mediaStatusChanged.emit(self.NoMedia)
             return
 
         if not path.lower().startswith(("http://", "https://")):
             self._force_audio_only = False
-            try:
-                self.mpv.vid = "auto"
-            except Exception:
-                pass
+            self._enqueue_cmd(("prop", "vid", "auto"))
 
+        self._stream_gen += 1
+        gen = self._stream_gen
+        self._pending_audio_url = ""
         self._path = path
         self._active_file = True
+        self._stopped = False
         self._eof_reached = False
         self._error_string = ""
         self._media_title = ""
@@ -374,6 +500,7 @@ class MpvPlayerBackend(QObject):
         self._duration_sec = 0.0
         self._width = 0
         self._height = 0
+        self._tracks = []
         self._video_codec = ""
         self._audio_codec = ""
         self._sample_rate = 0
@@ -381,51 +508,146 @@ class MpvPlayerBackend(QObject):
         self._fps = 0.0
         self._status = self.LoadingMedia
         self.mediaStatusChanged.emit(self.LoadingMedia)
-        self.mpv.pause = False
-        self.mpv.loadfile(self._path, "replace")
+
+        if self._path.lower().startswith(("http://", "https://")):
+            self._resolve_youtube_stream(gen, self._path)
+        else:
+            self._enqueue_cmd(("load", self._path, gen, ""))
+
+    def _resolve_youtube_stream(self, gen, page_url):
+        """Resolves direct YouTube stream URLs in Python (avoids external yt-dlp.exe path issues in .exe builds)."""
+        try:
+            import yt_dlp
+        except Exception:
+            self._enqueue_cmd(("load", page_url, gen, ""))
+            return
+
+        q = self._yt_quality
+        audio_only = self._force_audio_only
+        if audio_only or q == "audio":
+            fmt = "bestaudio/best"
+        elif q == "best":
+            fmt = "bestvideo+bestaudio/best"
+        else:
+            try:
+                h = int(q)
+            except (TypeError, ValueError):
+                h = 1080
+            fmt = f"bestvideo[height<={h}]+bestaudio/best[height<={h}]/best"
+
+        def _worker():
+            try:
+                opts = {
+                    "format": fmt,
+                    "quiet": True,
+                    "no_warnings": True,
+                    "noplaylist": True,
+                }
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    info = ydl.extract_info(page_url, download=False)
+
+                if self._shutting_down or gen != self._stream_gen or not self._active_file:
+                    return
+
+                if isinstance(info, dict) and "entries" in info and info["entries"]:
+                    info = info["entries"][0]
+
+                title = str((info or {}).get("title") or "")
+                headers = (info or {}).get("http_headers") or {}
+                ua = str(headers.get("User-Agent") or "")
+
+                req_formats = (info or {}).get("requested_formats") or []
+                video_url = ""
+                audio_url = ""
+
+                if len(req_formats) >= 2 and not audio_only:
+                    video_url = str(req_formats[0].get("url") or "")
+                    audio_url = str(req_formats[1].get("url") or "")
+                else:
+                    video_url = str((info or {}).get("url") or "")
+
+                if video_url:
+                    self._streamResolved.emit(gen, video_url, audio_url, title, ua)
+                else:
+                    self._streamFailed.emit(gen, page_url)
+            except Exception:
+                if not self._shutting_down and gen == self._stream_gen and self._active_file:
+                    self._streamFailed.emit(gen, page_url)
+
+        threading.Thread(target=_worker, name="luma-yt-resolve", daemon=True).start()
+
+    def _on_stream_resolved(self, gen, video_url, audio_url, title, user_agent):
+        if self._shutting_down or self._stopping or gen != self._stream_gen or not self._active_file:
+            return
+        if title:
+            self._media_title = title
+        self._pending_audio_url = audio_url or ""
+        self._enqueue_cmd(("load", video_url, gen, user_agent))
+
+    def _on_stream_failed(self, gen, fallback_url):
+        if self._shutting_down or self._stopping or gen != self._stream_gen or not self._active_file:
+            return
+        self._pending_audio_url = ""
+        self._enqueue_cmd(("load", fallback_url, gen, ""))
 
     def play(self):
-        if not self._active_file:
+        if not self._active_file or self._stopping:
             return
-        if self._eof_reached:
+        gen = self._stream_gen
+        if self._eof_reached or self._stopped:
             self._eof_reached = False
-            self.mpv.seek(0.0, reference="absolute", precision="exact")
-        self.mpv.pause = False
+            self._stopped = False
+            self._time_pos_sec = 0.0
+            self._enqueue_cmd(("seek", 0.0, gen))
+        self._enqueue_cmd(("pause", False, gen))
         self._state = self.PlayingState
         self.stateChanged.emit(self.PlayingState)
 
     def pause(self):
-        if not self._active_file:
+        if not self._active_file or self._stopping or self._stopped:
             return
-        self.mpv.pause = True
+        self._enqueue_cmd(("pause", True, self._stream_gen))
         self._state = self.PausedState
         self.stateChanged.emit(self.PausedState)
 
-    def stop(self):
-        self._active_file = False
-        self._eof_reached = False
-        self._force_audio_only = False
-        self._time_pos_sec = 0.0
+    def stop(self, unload=False):
+        if self._stopping:
+            return
+        self._stopping = True
         try:
-            self.mpv.command("stop")
-        except Exception:
-            pass
-        if self._state != self.StoppedState:
-            self._state = self.StoppedState
-            self.stateChanged.emit(self.StoppedState)
+            self._stream_gen += 1
+            gen = self._stream_gen
+            self._pending_audio_url = ""
+            self._stopped = True
+            self._eof_reached = False
+            self._time_pos_sec = 0.0
+
+            if unload:
+                self._active_file = False
+                self._force_audio_only = False
+                self._duration_sec = 0.0
+                self._width = 0
+                self._height = 0
+                self._tracks = []
+
+            self._enqueue_cmd(("stop", unload, gen))
+
+            self.positionChanged.emit(0)
+            if unload:
+                self.durationChanged.emit(0)
+
+            if self._state != self.StoppedState:
+                self._state = self.StoppedState
+                self.stateChanged.emit(self.StoppedState)
+        finally:
+            self._stopping = False
 
     def setPosition(self, position_ms):
-        if not self._active_file:
+        if not self._active_file or self._stopping:
             return
         sec = max(0.0, float(position_ms) / 1000.0)
         self._time_pos_sec = sec
-        try:
-            self.mpv.seek(sec, reference="absolute", precision="exact")
-        except Exception:
-            try:
-                self.mpv.time_pos = sec
-            except Exception:
-                pass
+        self._enqueue_cmd(("seek", sec, self._stream_gen))
 
     def position(self):
         return int(round(self._time_pos_sec * 1000.0))
@@ -440,42 +662,35 @@ class MpvPlayerBackend(QObject):
         return self._status
 
     def setVolume(self, volume):
-        try:
-            self.mpv.volume = float(max(0, min(100, volume)))
-        except Exception:
-            pass
+        self._enqueue_cmd(("prop", "volume", float(max(0, min(100, volume)))))
 
     def setPlaybackRate(self, rate):
-        try:
-            self.mpv.speed = float(rate)
-        except Exception:
-            pass
+        self._enqueue_cmd(("prop", "speed", float(rate)))
 
     def setAudioFilter(self, af_string):
-        try:
-            self.mpv.af = af_string or ""
-        except Exception:
-            pass
+        self._enqueue_cmd(("prop", "af", af_string or ""))
 
     def errorString(self):
         return self._error_string
 
     def isAudioOnly(self):
+        if not self._active_file or self._stopping:
+            return False
         if self._force_audio_only:
             return True
         if self._path.lower().endswith(AUDIO_EXTS):
             return True
-        try:
-            tracks = self.mpv.track_list or []
-            video_tracks = [t for t in tracks if t.get("type") == "video" and not t.get("albumart")]
-            if tracks and not video_tracks:
+        tracks = self._tracks
+        if tracks:
+            video_tracks = [
+                t for t in tracks if isinstance(t, dict) and t.get("type") == "video" and not t.get("albumart")
+            ]
+            if not video_tracks:
                 return True
-        except Exception:
-            pass
         return False
 
     def isVideoAvailable(self):
-        if self.isAudioOnly():
+        if not self._active_file or self.isAudioOnly():
             return False
         return self._width > 0 and self._height > 0
 
@@ -502,6 +717,11 @@ class MpvPlayerBackend(QObject):
 
     def shutdown(self):
         self._shutting_down = True
+        self._stream_gen += 1
+        try:
+            self._cmd_queue.put(None)
+        except Exception:
+            pass
         try:
             self.mpv.terminate()
         except Exception:
@@ -559,9 +779,6 @@ class VideoPlayer(BuildMixin, PlaybackMixin, SubtitleMixin, ImmersiveMixin, QMai
         self._yt_current_item = None
         self._yt_current_title = ""
 
-        # build_ui() ට පෙර transport methods wrap කිරීම (Main Play button, Center click, Shortcuts සියල්ලටම)
-        self._wrap_stream_transport_methods()
-
         # ---- build UI first so video_widget is parented inside VideoHost before winId() is queried
         self.video_widget = VideoSurface()
         self.inset = Glide(1.0, self)
@@ -586,7 +803,7 @@ class VideoPlayer(BuildMixin, PlaybackMixin, SubtitleMixin, ImmersiveMixin, QMai
         if hasattr(self, "empty_state"):
             self.empty_state.installEventFilter(self)
 
-        # ---- YouTube Search & Stream Dialog + 10-Band Audio Equalizer (Separate top-level windows for clean IME)
+        # ---- YouTube Search & Stream Dialog + 10-Band Audio Equalizer
         self.yt_dialog = YouTubeDialog(self)
         self.yt_dialog.setWindowFlag(Qt.Window, True)
         self.yt_dialog.streamRequested.connect(self._on_youtube_stream_requested)
@@ -650,19 +867,52 @@ class VideoPlayer(BuildMixin, PlaybackMixin, SubtitleMixin, ImmersiveMixin, QMai
             surface.wheeled.connect(lambda steps: self.nudge_volume(steps * 5))
         self.shortcuts = bind_shortcuts(self)
 
+        # ---- Stop button එක UI එකෙන් සම්පූර්ණයෙන්ම ඉවත් කිරීම
+        self._remove_stop_controls()
+
         self._restore_settings()
         self._apply_equalizer_state(self.eq_dialog.get_state(), announce=False)
 
         QTimer.singleShot(2500, lambda: self.check_for_updates(manual=False))
 
-    # ------------------------------------------------------------ stream transport overrides
-    def toggle_playback(self):
-        """Main Play button, Center video click, සහ Spacebar සඳහා YouTube-aware Play/Pause."""
-        if self._is_stream_active():
-            self._stream_toggle_playback()
+    @staticmethod
+    def _detach_and_hide_widget(btn):
+        if btn is None:
             return
-        super().toggle_playback()
+        try:
+            parent = btn.parentWidget()
+            if parent is not None and parent.layout() is not None:
+                parent.layout().removeWidget(btn)
+                parent.layout().activate()
+            btn.hide()
+            btn.setEnabled(False)
+            btn.setFixedSize(0, 0)
+        except Exception:
+            pass
 
+    def _remove_stop_controls(self):
+        """Removes the Stop button from the main control bar and floating bar."""
+        self._detach_and_hide_widget(getattr(self, "stop_button", None))
+        if hasattr(self, "float_bar") and self.float_bar is not None:
+            self._detach_and_hide_widget(getattr(self.float_bar, "stop_button", None))
+
+        protected = {
+            getattr(self, "play_button", None),
+            getattr(self, "prev_button", None),
+            getattr(self, "next_button", None),
+        }
+        for container in (self, getattr(self, "float_bar", None)):
+            if container is None:
+                continue
+            for btn in container.findChildren(QAbstractButton):
+                if btn in protected:
+                    continue
+                obj_name = btn.objectName().strip().lower()
+                tip = btn.toolTip().strip().lower()
+                if obj_name in ("stop", "stop_button", "btn_stop") or tip.startswith("stop"):
+                    self._detach_and_hide_widget(btn)
+
+    # ------------------------------------------------------------ stream transport overrides
     def _is_stream_active(self):
         mp = getattr(self, "media_player", None)
         return bool(
@@ -671,61 +921,36 @@ class VideoPlayer(BuildMixin, PlaybackMixin, SubtitleMixin, ImmersiveMixin, QMai
             and mp._path.lower().startswith(("http://", "https://"))
         )
 
-    def _wrap_stream_transport_methods(self):
-        for name, fn in list(PlaybackMixin.__dict__.items()):
-            if not callable(fn) or name.startswith("__") or name == "toggle_playback":
-                continue
+    def toggle_playback(self):
+        """Main Play button, Center video click, සහ Spacebar සඳහා YouTube-aware Play/Pause."""
+        if self._is_stream_active():
+            self._stream_toggle_playback()
+            return
+        super().toggle_playback()
 
-            if name in ("skip", "seek_relative", "seek_by", "jump", "nudge_position"):
-                orig = getattr(self, name)
+    def seek_by(self, amount):
+        if self._is_stream_active():
+            self._stream_skip(amount)
+            return
+        super().seek_by(amount)
 
-                @functools.wraps(fn)
-                def _wrapped_skip(delta, *args, orig_fn=orig, **kwargs):
-                    if self._is_stream_active():
-                        self._stream_skip(delta)
-                        return
-                    return orig_fn(delta, *args, **kwargs)
+    def previous_video(self):
+        if self._is_stream_active():
+            self._stream_prev()
+            return
+        super().previous_video()
 
-                setattr(self, name, _wrapped_skip)
+    def next_video(self, auto=False):
+        if self._is_stream_active() and not auto:
+            self._stream_next()
+            return True
+        return super().next_video(auto=auto)
 
-            elif name in ("prev_track", "previous_track", "previous_video", "prev", "previous", "play_prev"):
-                orig = getattr(self, name)
-
-                @functools.wraps(fn)
-                def _wrapped_prev(*args, orig_fn=orig, **kwargs):
-                    if self._is_stream_active():
-                        self._stream_prev()
-                        return
-                    return orig_fn(*args, **kwargs)
-
-                setattr(self, name, _wrapped_prev)
-
-            elif name in ("next_track", "next_video", "next", "play_next"):
-                orig = getattr(self, name)
-
-                @functools.wraps(fn)
-                def _wrapped_next(*args, orig_fn=orig, **kwargs):
-                    # `next_video(auto=True)` is the end-of-media advance; the stream queue has its
-                    # own handler for that, so only a deliberate Next press is taken over here
-                    automatic = bool(kwargs.get("auto") or (args and args[0] is True))
-                    if self._is_stream_active() and not automatic:
-                        self._stream_next()
-                        return True
-                    return orig_fn(*args, **kwargs)
-
-                setattr(self, name, _wrapped_next)
-
-            elif name in ("stop", "stop_playback"):
-                orig = getattr(self, name)
-
-                @functools.wraps(fn)
-                def _wrapped_stop(*args, orig_fn=orig, **kwargs):
-                    if self._is_stream_active():
-                        self._stream_stop()
-                        return
-                    return orig_fn(*args, **kwargs)
-
-                setattr(self, name, _wrapped_stop)
+    def stop_playback(self):
+        if self._is_stream_active():
+            self._stream_stop()
+            return
+        super().stop_playback()
 
     def _stream_toggle_playback(self):
         mp = self.media_player
@@ -770,7 +995,7 @@ class VideoPlayer(BuildMixin, PlaybackMixin, SubtitleMixin, ImmersiveMixin, QMai
             self.toast("No more videos in YouTube queue")
 
     def _stream_stop(self):
-        self.media_player.stop()
+        self.media_player.stop(unload=True)
         self._vis_path = ""
         self._yt_current_item = None
         self._yt_current_title = ""
@@ -931,7 +1156,7 @@ class VideoPlayer(BuildMixin, PlaybackMixin, SubtitleMixin, ImmersiveMixin, QMai
             self.yt_dialog.search_input.setFocus(Qt.ActiveWindowFocusReason)
 
     def _on_youtube_stream_requested(self, url, title, quality, enqueue):
-        if enqueue and self.media_player._active_file:
+        if enqueue and self.media_player._active_file and not self.media_player._stopped:
             self._yt_queue.append((url, title, quality))
             self.toast(f"Added to queue: {title} ({len(self._yt_queue)} waiting)")
             return
@@ -1111,12 +1336,12 @@ class VideoPlayer(BuildMixin, PlaybackMixin, SubtitleMixin, ImmersiveMixin, QMai
 
     def _apply_equalizer_state(self, state, announce=True):
         af_str = build_mpv_af(state)
-        if af_str != self._applied_af:       # dragging a band sends many updates; only real changes reach mpv
+        if af_str != self._applied_af:
             self._applied_af = af_str
             self.media_player.setAudioFilter(af_str)
         self._style_toolbar_buttons()
         key = (bool(state.get("enabled", True)), state.get("preset", "Custom"))
-        if announce and key != self._eq_announced:   # one toast per preset / bypass change, not one per drag step
+        if announce and key != self._eq_announced:
             if not key[0]:
                 self.toast("Equalizer bypassed")
             else:
@@ -1159,7 +1384,7 @@ class VideoPlayer(BuildMixin, PlaybackMixin, SubtitleMixin, ImmersiveMixin, QMai
             self.visualizer.setGeometry(self.audio_stage.rect())
             self.visualizer.show()
             self.visualizer.raise_()
-            self.audio_stage.set_covered(True)   # the stage's own animation would be hidden anyway
+            self.audio_stage.set_covered(True)
         elif has_active:
             if hasattr(self, "empty_state"):
                 self.empty_state.hide()
@@ -1346,8 +1571,6 @@ class VideoPlayer(BuildMixin, PlaybackMixin, SubtitleMixin, ImmersiveMixin, QMai
         super().closeEvent(event)
 
     def _stop_background_workers(self):
-        """Ask every helper thread to finish before the window goes away (no 'thread destroyed'
-        crashes, no half-written temp files)."""
         worker = getattr(self, "_update_worker", None)
         if worker is not None:
             try:

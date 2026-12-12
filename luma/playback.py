@@ -199,7 +199,6 @@ class PlaybackMixin:
         name = os.path.basename(path)
 
         mp = self.media_player
-        mp.stop()
         self._ended = False
         self._last_pos = 0
         self._duration = 0
@@ -329,7 +328,7 @@ class PlaybackMixin:
     def previous_video(self):
         if not self.paths:
             return
-        if self.current_index != -1 and self.media_player.position() > 3000:
+        if self.current_index != -1 and not self._ended and self.media_player.position() > 3000:
             self.set_position(0)  # like a CD player: first press restarts the video
             return
         if self.shuffle and self._history:

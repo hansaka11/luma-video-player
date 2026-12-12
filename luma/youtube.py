@@ -81,13 +81,20 @@ def _normalize_text(text):
 
 
 def find_ytdlp_executable():
-    """venv හෝ system PATH තුළ ඇති yt-dlp executable path එක සොයා ගනී."""
-    exe_dir = os.path.dirname(sys.executable)
-    for name in ("yt-dlp.exe", "yt-dlp"):
-        cand = os.path.join(exe_dir, name)
-        if os.path.isfile(cand):
-            return cand
-    return shutil.which("yt-dlp") or shutil.which("youtube-dl") or ""
+    """PyInstaller _internal (sys._MEIPASS), app folder, හෝ system PATH තුළ ඇති yt-dlp executable path එක සොයා ගනී."""
+    candidates = []
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        candidates.append(sys._MEIPASS)
+    candidates.append(os.path.dirname(sys.executable))
+    for folder in candidates:
+        if not folder:
+            continue
+        for name in ("yt-dlp.exe", "yt-dlp"):
+            cand = os.path.join(folder, name)
+            if os.path.isfile(cand):
+                return cand.replace("\\", "/")
+    found = shutil.which("yt-dlp") or shutil.which("youtube-dl") or ""
+    return found.replace("\\", "/") if found else ""
 
 
 def is_stream_url(text):
@@ -497,7 +504,7 @@ class YouTubeResultCard(QWidget):
             return
         if value >= 0.995:
             self._fx = None
-            self.setGraphicsEffect(None)     # an idle row costs nothing: no offscreen rendering
+            self.setGraphicsEffect(None)
         else:
             effect.setOpacity(clamp(value))
 
@@ -524,7 +531,7 @@ class YouTubeResultCard(QWidget):
             p.setPen(QPen(edge, 1.2))
             p.setBrush(Qt.NoBrush)
             p.drawRoundedRect(card.adjusted(0.6, 0.6, -0.6, -0.6), 7.4, 7.4)
-        if hover > 0.01:   # a bar on the left edge that grows as the row is pointed at
+        if hover > 0.01:
             bar = QColor(self.accent_color)
             bar.setAlphaF(0.9 * hover)
             height = 10.0 + 34.0 * hover
@@ -541,7 +548,7 @@ class _SkeletonRow(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.phase = -1.0       # negative: no band (animations off)
+        self.phase = -1.0
         self._path = None
         self._path_size = None
 
@@ -569,7 +576,7 @@ class _SkeletonRow(QWidget):
         p.setBrush(BASE_FILL)
         p.drawRoundedRect(QRectF(self.rect()).adjusted(2, 2, -2, -2), 8.0, 8.0)
 
-        centre = self.phase * 1.6 - 0.3     # the band travels from just off the left edge to past the right
+        centre = self.phase * 1.6 - 0.3
         half = 0.17
 
         def tone(x):
@@ -820,7 +827,7 @@ class YouTubeDialog(QDialog):
 
     # ------------------------------------------------------------ searching
     def _start_search(self, query):
-        self._cancel_workers()      # a newer search always wins over one that is still running
+        self._cancel_workers()
         self._clear_results()
         self._searching = True
         self.action_btn.setEnabled(False)
@@ -896,7 +903,7 @@ class YouTubeDialog(QDialog):
         if not self._is_current(self._thumb_worker):
             return
         if 0 <= idx < len(self._cards):
-            self._cards[idx].set_thumbnail(QPixmap.fromImage(image))   # the pixmap is made here, on the GUI thread
+            self._cards[idx].set_thumbnail(QPixmap.fromImage(image))
 
     def _on_current_changed(self, current, previous):
         for list_item, selected in ((previous, False), (current, True)):
@@ -910,7 +917,7 @@ class YouTubeDialog(QDialog):
         for _ in range(self.SKELETON_ROWS):
             list_item = QListWidgetItem()
             list_item.setSizeHint(QSize(0, 96))
-            list_item.setFlags(Qt.NoItemFlags)       # not selectable while loading
+            list_item.setFlags(Qt.NoItemFlags)
             row = _SkeletonRow(self)
             self.results_list.addItem(list_item)
             self.results_list.setItemWidget(list_item, row)
@@ -988,5 +995,5 @@ class YouTubeDialog(QDialog):
 
     def closeEvent(self, event):
         if self._thumb_worker is not None:
-            self._thumb_worker.cancel()      # nobody is looking at the pictures any more
+            self._thumb_worker.cancel()
         super().closeEvent(event)
