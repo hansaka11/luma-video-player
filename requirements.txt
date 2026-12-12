@@ -1,0 +1,15 @@
+PyQt5>=5.15
+python-mpv>=1.0.1
+numpy>=1.21
+
+# libmpv itself is not a pip package: on Windows put libmpv-2.dll next to player.py,
+# on Linux / macOS install libmpv (for example: sudo apt install libmpv2)
+
+# YouTube search and streaming
+yt-dlp
+
+# decodes audio for the beat-synced visualizer (an ffmpeg on the PATH works as well)
+av>=10
+
+# optional: better guessing of subtitle file encodings
+# charset-normalizer>=3.0
