@@ -10,14 +10,47 @@ from PyQt5.QtMultimedia import QMediaContent, QMediaPlayer
 from PyQt5.QtWidgets import QFileDialog, QListWidgetItem
 
 from . import APP_NAME
-from .config import ASPECTS, REPEAT_ALL, REPEAT_NAMES, REPEAT_OFF, REPEAT_ONE, SPEEDS
+from .config import ASPECT_CYCLE, ASPECTS, REPEAT_ALL, REPEAT_NAMES, REPEAT_OFF, REPEAT_ONE, SPEEDS
 from .motion import clamp
 from .popups import ROLE_DUR, ROLE_PATH, ROLE_PROGRESS, ROLE_UID
+from .streams import display_title as _display_title, is_stream_url
 from .subtitles import find_subtitle_for
 from .util import AUDIO_EXTS, MEDIA_EXTS, SUB_EXTS, VIDEO_EXTS, collect_videos, format_time, keep_awake
 
 
 class PlaybackMixin:
+    # ------------------------------------------------------------ names
+    def display_title(self, path_or_url, fallback=None):
+        """The one way the interface names a playlist entry, the header, the window title, the
+        visualizer and the full screen title.
+
+        Stream URLs resolve through `self._stream_titles` (YouTube watch URL and resolved
+        googlevideo URL -> the title yt-dlp reported); local files show their file name.
+        os.path.basename() / QUrl.fileName() are never applied to an http(s) URL."""
+        return _display_title(path_or_url, fallback)
+
+    def refresh_stream_titles(self):
+        """Re-label playlist rows that point at streams (called when the title registry learns a
+        new title, which can happen long after the row was added)."""
+        listing = self.playlist_popup.list
+        changed = False
+        for row in range(listing.count()):
+            item = listing.item(row)
+            path = item.data(ROLE_PATH)
+            if path and is_stream_url(path):
+                name = self.display_title(path, fallback=item.text())
+                if name and item.text() != name:
+                    item.setText(name)
+                    changed = True
+        if changed:
+            listing.viewport().update()
+        current = self.current_index
+        if 0 <= current < len(self.paths) and is_stream_url(self.paths[current]):
+            name = self.display_title(self.paths[current])
+            self.now_playing.setText(name)
+            self.fx.title = name
+            self.setWindowTitle("%s – %s" % (name, APP_NAME))
+
     # ------------------------------------------------------------ opening media
     def open_file(self):
         media_patterns = " ".join("*" + ext for ext in MEDIA_EXTS)
@@ -101,7 +134,7 @@ class PlaybackMixin:
     def _append_item(self, path):
         uid = self._next_uid
         self._next_uid += 1
-        item = QListWidgetItem(os.path.basename(path))
+        item = QListWidgetItem(self.display_title(path))
         item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsDragEnabled)
         item.setToolTip(path)
         item.setData(ROLE_PATH, path)
@@ -196,7 +229,7 @@ class PlaybackMixin:
         self.current_index, self.current_uid = index, self.uids[index]
         self._played.add(self.current_uid)
         path = self.paths[index]
-        name = os.path.basename(path)
+        name = self.display_title(path)
 
         mp = self.media_player
         self._ended = False
@@ -221,12 +254,15 @@ class PlaybackMixin:
 
         self.library.push_recent(path)
         self._pending_resume, self._announce_resume = None, False
+        self._cancel_resume_offer()
         if start_at is not None:
             self._pending_resume = int(start_at)
         elif self.resume_enabled and not from_start:
-            entry = self.library.get_resume(path)
-            if entry:
+            entry = self.library.get_resume(path)   # only videos over 5 minutes, stopped before 95 %
+            if entry and self.resume_mode == "auto":
                 self._pending_resume, self._announce_resume = entry[0], True
+            elif entry:
+                self._resume_offer = (path, entry[0])   # "Resume from 12:34?" once it has loaded
         self.clear_subtitles()
         found = find_subtitle_for(path)
         if found:
@@ -470,6 +506,7 @@ class PlaybackMixin:
             self.play_button.set_busy(False)
         if status in (S.LoadedMedia, S.BufferedMedia):
             self._apply_pending_resume()
+            self._offer_resume()
             self.update_info()
         if status == S.EndOfMedia:
             self._on_end()
@@ -564,16 +601,25 @@ class PlaybackMixin:
         self.set_speed(1.0)
 
     def set_aspect(self, index, announce=True):
+        """Picture shape (config.ASPECTS). The window decides where the picture goes, mpv is told
+        whether to keep or force the shape; the zoom is left as it is."""
         self.aspect_idx = index % len(ASPECTS)
-        name, fill = ASPECTS[self.aspect_idx]
-        self.video_host.set_fill(fill)
+        name, kind, ratio = ASPECTS[self.aspect_idx]
+        self.media_player.setAspectMode(kind, ratio)
+        self.video_host.set_mode(kind, ratio)
         self.sync_overlays()
         self.settings.setValue("aspect", self.aspect_idx)
         if announce:
-            self.toast("Picture: %s" % name)
+            self.toast("Aspect: %s" % name, "film")
 
     def cycle_aspect(self):
-        self.set_aspect(self.aspect_idx + 1)
+        """A: Auto (Fit) -> 16:9 -> 21:9 -> 4:3 -> Stretch -> Auto ..."""
+        current = self.aspect_idx
+        if current in ASPECT_CYCLE:
+            nxt = ASPECT_CYCLE[(ASPECT_CYCLE.index(current) + 1) % len(ASPECT_CYCLE)]
+        else:
+            nxt = ASPECT_CYCLE[1]   # from Fill (menu only) on to the next shape after Fit
+        self.set_aspect(nxt)
 
     # ------------------------------------------------------------ A-B loop
     def toggle_ab_loop(self):

@@ -6,13 +6,15 @@ from PyQt5.QtCore import QPoint, QSize, Qt
 from PyQt5.QtGui import QColor, QIcon, QPainter, QPixmap
 from PyQt5.QtWidgets import QAction, QApplication, QHBoxLayout, QFrame, QLabel, QSizePolicy, QStackedLayout, QVBoxLayout, QWidget
 
+from .config import SPEEDS
 from .icons import make_icon
 from .keys import SHEET, SHEET_TIP
-from .layout import Collapsible, SubtitleStrip
+from .layout import Collapsible
 from .menus import make_menu, popup_above, populate_main_menu, populate_subtitle_menu
 from .motion import Motion
+from .overlay import FloatingSubtitleOverlay
 from .popups import PlaylistPopup, ShortcutsSheet, SpeedPopup
-from .stage import AudioStage, EmptyState, StageFrame, VideoHost
+from .stage import AudioStage, EmptyState, StageFrame, StageHolder, VideoHost
 from .theme import C, THEMES, build_style
 from .util import format_time
 from .widgets import (
@@ -23,7 +25,6 @@ from .widgets import (
     SeekBar,
     VolumeSlider,
 )
-from .config import SPEEDS
 
 
 def _make_theme_swatch_icon(hex_color, active=False):
@@ -73,18 +74,21 @@ class BuildMixin:
         self.outer.setContentsMargins(*self.MARGINS)
         self.outer.setSpacing(0)
 
+        # The fold-away wrappers are born inside `root` (still hidden), never as parentless widgets:
+        # a parentless widget is a top-level window, and showing one maps a bordered native window
+        # titled "Luma Player" for a moment before the main window opens.
         self.header = self._build_header()
-        self.header_wrap = Collapsible(self.header, 0, 6)
+        self.header_wrap = Collapsible(self.header, 0, 6, root)
         self.outer.addWidget(self.header_wrap)
 
         self.outer.addWidget(self._build_stage(), 1)
 
         self.bottom = self._build_controls()
-        self.bottom_wrap = Collapsible(self.bottom, 6, 0)
+        self.bottom_wrap = Collapsible(self.bottom, 6, 0, root)
         self.outer.addWidget(self.bottom_wrap)
 
         self.status_bar = self._build_status()
-        self.status_wrap = Collapsible(self.status_bar, 3, 0)
+        self.status_wrap = Collapsible(self.status_bar, 3, 0, root)
         self.outer.addWidget(self.status_wrap)
         self.setCentralWidget(root)
 
@@ -150,7 +154,8 @@ class BuildMixin:
         box = QVBoxLayout(frame)
         box.setContentsMargins(2, 2, 2, 2)
         box.setSpacing(0)
-        self.holder = QWidget()
+        # StageHolder can round its corners (a mask) so nothing square pokes past the frame
+        self.holder = StageHolder()
         self.video_stack = QStackedLayout(self.holder)
         self.video_stack.setContentsMargins(0, 0, 0, 0)
         self.empty_state = EmptyState()
@@ -166,8 +171,11 @@ class BuildMixin:
         self.video_stack.addWidget(self.audio_stage)
         self.video_stack.setCurrentWidget(self.empty_state)
         box.addWidget(self.holder, 1)
-        self.sub_strip = SubtitleStrip()
-        box.addWidget(self.sub_strip)
+
+        # Floating click-through subtitle overlay. It is a top-level see-through window laid over
+        # the picture, NOT a widget in this layout, so it can never squeeze or shift the video.
+        # It stays unmapped (no native window) until the first cue has to be shown.
+        self.sub_strip = FloatingSubtitleOverlay(self)
         return frame
 
     def _build_playlist_popup(self):
@@ -260,10 +268,13 @@ class BuildMixin:
         row.addWidget(self.volume_value)
         row.addSpacing(8)
 
+        self.mini_button = IconButton("pip", "Mini player: a small window in the corner (I)", size=(30, 30), icon_px=16)
+        self.mini_button.clicked.connect(self.toggle_mini_player)
         self.fullscreen_button = IconButton("fullscreen", "Full screen (F)", size=(30, 30), icon_px=16)
         self.fullscreen_button.clicked.connect(self.toggle_fullscreen)
         self.more_button = IconButton("more", "More options (or right-click the picture)", size=(30, 30), icon_px=16)
         self.more_button.clicked.connect(lambda: self.show_main_menu())
+        row.addWidget(self.mini_button)
         row.addWidget(self.fullscreen_button)
         row.addWidget(self.more_button)
         layout.addLayout(row)
@@ -284,9 +295,15 @@ class BuildMixin:
         self.hint_label = ClickLabel("F1  ·  Keyboard shortcuts")
         self.hint_label.setObjectName("hint")
         self.hint_label.clicked.connect(self.show_shortcuts)
+        # the sleep timer's countdown (hidden while no timer is set; click it for the presets)
+        self.sleep_label = ClickLabel("")
+        self.sleep_label.setObjectName("info")
+        self.sleep_label.setToolTip("Sleep timer: click to change or switch it off")
+        self.sleep_label.hide()
         layout.addWidget(self.status_label)
         layout.addWidget(self.info_label)
         layout.addStretch()
+        layout.addWidget(self.sleep_label)
         layout.addWidget(self.hint_label)
         return bar
 
@@ -366,7 +383,23 @@ class BuildMixin:
             widget.update()
 
         self.playlist_popup.list.viewport().update()
+        self.apply_stage_clip()   # the new theme may have a different corner radius
         self.update()
+
+    def apply_stage_clip(self):
+        """Clip the picture to the stage frame's rounded inner edge in the normal window, and
+        drop every clip in full screen / cinema mode so the video runs edge to edge.
+
+        Two masks are needed: the holder's clips the painted views (welcome screen, audio stage,
+        visualizer); the native video surface gets its own window region from VideoHost, because
+        a native window ignores both style sheets and the masks of non-native parents. Both are
+        rebuilt only on resize, theme switch or mode change, never per frame."""
+        # full screen, cinema mode and the borderless mini player all run the picture edge to edge
+        immersive = bool(getattr(self, "_immersive", False)) or bool(getattr(self, "_mini", False))
+        self.stage_frame.set_square(immersive)
+        radius = 0.0 if immersive else self.stage_frame.inner_radius()
+        self.holder.set_corner_radius(radius)
+        self.video_host.set_corner_radius(radius)
 
     # ------------------------------------------------------------ small panels
     def _pin_toggled(self, on):

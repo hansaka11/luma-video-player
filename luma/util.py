@@ -56,7 +56,10 @@ collect_media = collect_videos
 
 
 def display_name(path):
-    return os.path.basename(path)
+    """Name to show for a path or stream URL (streams resolve through the title registry)."""
+    from .streams import display_title   # local import: streams imports Qt, util must not
+
+    return display_title(path)
 
 
 def keep_awake(on):

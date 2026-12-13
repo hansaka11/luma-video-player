@@ -4,10 +4,18 @@ from PyQt5.QtCore import QEasingCurve, QPoint, QRect, Qt
 from PyQt5.QtGui import QCursor
 from PyQt5.QtWidgets import QApplication
 
-from .motion import Motion
-from .overlay import FloatingBar
+from .motion import Motion, clamp
+from .overlay import FloatingBar, GlassMode
 
 HIDE_STYLE = "QFrame#videoframe { border: none; border-radius: 0; }"
+
+# While the control bar lives inside FloatingBar its solid theme panel (QFrame#bottom in theme.py)
+# must disappear, or it would cover the custom-painted Liquid Glass capsule behind it. A widget's
+# own style sheet outranks the inherited window sheet, so this wins even across theme switches.
+FLOATING_BOTTOM_STYLE = (
+    "QFrame#bottom { background: transparent; background-color: transparent; "
+    "border: none; border-radius: 0px; }"
+)
 
 
 class ImmersiveMixin:
@@ -34,6 +42,7 @@ class ImmersiveMixin:
         self._set_immersive(True)
         self.fullscreen_button.set_icon("exit_fullscreen")
         self.apply_sub_size()
+        self._update_sub_clearance()
 
     def exit_fullscreen(self):
         if not self.isFullScreen():
@@ -46,6 +55,7 @@ class ImmersiveMixin:
             self._set_immersive(False)
         self.fullscreen_button.set_icon("fullscreen")
         self.apply_sub_size()
+        self._update_sub_clearance()
 
     def toggle_cinema(self):
         self.cinema = not self.cinema
@@ -69,16 +79,60 @@ class ImmersiveMixin:
         elif self.cinema:
             self.toggle_cinema()
 
+    def _wire_sub_lift(self):
+        if getattr(self, "_sub_lift_wired", False):
+            return
+        fb = getattr(self, "float_bar", None)
+        fx = getattr(self, "fx", None)
+        if fb is None or fx is None or not hasattr(fb, "progress"):
+            return
+        fb.progress.connect(self._on_float_bar_progress)
+        # the FX layer maps itself above everything when an effect starts (a new video's fade from
+        # black, a toast ...): put the subtitles back on top right after
+        fx.shown.connect(self._keep_subs_on_top)
+        self._sub_lift_wired = True
+
+    def _on_float_bar_progress(self, t):
+        t = clamp(float(t))
+        if abs(t - getattr(self, "_sub_lift_t", -1.0)) < 0.0005:
+            return
+        self._sub_lift_t = t
+        self._update_sub_clearance()
+
+    def _update_sub_clearance(self):
+        strip = getattr(self, "sub_strip", None)
+        if strip is not None and hasattr(strip, "reposition"):
+            strip.reposition()
+
+    def _keep_subs_on_top(self):
+        strip = getattr(self, "sub_strip", None)
+        if strip is not None and hasattr(strip, "keep_on_top"):
+            strip.keep_on_top()
+
+    def _refresh_glass(self):
+        """Repaint the surfaces whose look depends on GlassMode (their caches key on it)."""
+        for name in ("playlist_popup", "speed_popup", "shortcuts_sheet", "fx"):
+            widget = getattr(self, name, None)
+            if widget is not None and widget.isVisible():
+                widget.update()
+        bubble = getattr(getattr(self, "position_slider", None), "bubble", None)
+        if bubble is not None and bubble.isVisible():
+            bubble.update()
+
     def _set_immersive(self, on):
         if on == self._immersive:
             return
+        self._wire_sub_lift()
         self._immersive = on
+        GlassMode.set_immersive(on)
+        self._refresh_glass()
         animate = self.isVisible() and not self.isFullScreen()
         self.speed_popup.hide()  # it was anchored to a button that is about to move
         if on:
             self.set_compact(True)
             self._dock_bar(True)
             self.stage_frame.setStyleSheet(HIDE_STYLE)
+            self.apply_stage_clip()   # square frame, no masks: the video runs edge to edge
             self._last_mouse = QCursor.pos()
             self.mouse_poll.start()
             self.centralWidget().setCursor(Qt.BlankCursor)
@@ -92,6 +146,7 @@ class ImmersiveMixin:
             self.set_compact(False)
             self._dock_bar(False)
             self.stage_frame.setStyleSheet("")
+            self.apply_stage_clip()   # back to the themed rounded corners
         for wrap in (self.header_wrap, self.status_wrap, self.bottom_wrap):
             wrap.set_open(not on, animate)
         target = 0.0 if on else 1.0
@@ -99,6 +154,8 @@ class ImmersiveMixin:
             self.inset.to(target, Motion.SLOW, QEasingCurve.InOutCubic)
         else:
             self.inset.set(target)
+        self._sub_lift_t = 1.0 if (on and self.current_index == -1) else 0.0
+        self._update_sub_clearance()
         self.sync_overlays()
         if on:
             if self.current_index == -1:
@@ -117,26 +174,37 @@ class ImmersiveMixin:
         """Move the control bar between the window layout and the floating overlay window."""
         if floating:
             self.bottom_wrap.release()
+            # transparent BEFORE it is re-parented, so the glass is never covered for even a frame
+            self.bottom.setStyleSheet(FLOATING_BOTTOM_STYLE)
+            self.bottom.setAutoFillBackground(False)
+            # the seek bar normally paints its own solid panel backdrop (a repaint shortcut); over
+            # glass that would show as a dark slab, so it draws see-through while docked
+            self.position_slider.set_opaque(False)
             self.float_bar.layout().addWidget(self.bottom)
             self.bottom.show()
         else:
             self.float_bar.layout().removeWidget(self.bottom)
+            self.bottom.setStyleSheet("")   # back to the solid theme panel from theme.py
+            self.position_slider.set_opaque(True)
             self.bottom_wrap.adopt(self.bottom)
 
     # ------------------------------------------------------------ the floating bar
     def place_float_bar(self):
-        """Centre the bar near the bottom of the picture, above the subtitle strip if there is one."""
+        """Centre the bar near the bottom edge; subtitles lift smoothly above it (in step with
+        FloatingBar.progress), clearing both the glass card and the TimeBubble over the seek bar."""
+        self._wire_sub_lift()
         pad = FloatingBar.PAD
         bar = self.float_bar
         central = self.centralWidget()
         self.bottom.layout().activate()
         width = max(400, min(900, central.width() - 40))
         bar.setFixedSize(width + 2 * pad, self.bottom.sizeHint().height() + 2 * pad)
-        gap = 26 + (self.sub_strip.height() if self.sub_strip.isVisible() else 0)
+        gap = 20
         origin = central.mapToGlobal(QPoint(0, 0))
         x = origin.x() + (central.width() - bar.width()) // 2
         y = origin.y() + central.height() - bar.height() - gap + pad
         bar.place(QPoint(x, y))
+        self._update_sub_clearance()
 
     def reveal_controls(self):
         self.place_float_bar()
@@ -145,6 +213,7 @@ class ImmersiveMixin:
         self.centralWidget().unsetCursor()
         if self.current_index != -1:
             self.fx.chrome.to(1.0, Motion.BASE)
+        self._keep_subs_on_top()
         self.fs_timer.start()
 
     def restart_hide_timer(self):
@@ -208,3 +277,4 @@ class ImmersiveMixin:
             self.mini_progress.place(self.overlay_area())
             if self.float_bar.is_revealed():
                 self.place_float_bar()
+        self._update_sub_clearance()

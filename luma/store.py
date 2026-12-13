@@ -13,8 +13,12 @@ class Library:
     MAX_RECENT = 12
     MAX_RESUME = 250
     MIN_START = 8000      # ms: the first few seconds are not worth resuming
-    TAIL = 12000          # ms: stopping this close to the end counts as finished
-    MIN_LENGTH = 30000    # ms: short clips just start over
+    FINISHED = 0.95       # past 95 % of the running time counts as watched: the spot is forgotten
+    MIN_LENGTH = 300000   # ms: only videos longer than 5 minutes remember where you stopped
+
+    @classmethod
+    def _worth_keeping(cls, pos, dur):
+        return dur > cls.MIN_LENGTH and cls.MIN_START <= pos <= dur * cls.FINISHED
 
     def __init__(self, settings):
         self._settings = settings
@@ -54,7 +58,7 @@ class Library:
             pos, dur = int(entry["pos"]), int(entry["dur"])
         except (KeyError, TypeError, ValueError):
             return None
-        if pos < self.MIN_START or pos > dur - self.TAIL:
+        if not self._worth_keeping(pos, dur):
             return None
         return pos, dur
 
@@ -63,8 +67,8 @@ class Library:
         return entry[0] / float(entry[1]) if entry else None
 
     def set_resume(self, path, pos, dur):
-        """Remember `pos`. Near the start or end it forgets instead (nothing worth resuming)."""
-        if dur < self.MIN_LENGTH or pos < self.MIN_START or pos > dur - self.TAIL:
+        """Remember `pos`. For short videos, near the start, or past 95 % it forgets instead."""
+        if not self._worth_keeping(pos, dur):
             self.clear_resume(path)
             return
         self.resume[path] = {"pos": int(pos), "dur": int(dur), "ts": time.time()}

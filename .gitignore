@@ -1,23 +1,25 @@
-# Virtual Environment
+# Virtual environment
 venv/
 .venv/
+env/
 
-# PyInstaller & Inno Setup Build Outputs
+# PyInstaller & Inno Setup build folders
 build/
 dist/
 Output/
-*.spec
 *.exe
+*.zip
 
-# Python Cache
+# Python cache & logs
 __pycache__/
 *.py[cod]
+*$py.class
+*.log
 
-# Large Binary DLL (bundled inside Setup.exe release)
-libmpv-2.dll
-
-# Editor & OS Files
+# IDE & OS files
 .vscode/
 .idea/
 .DS_Store
 Thumbs.db
+*.dll
+*.exe

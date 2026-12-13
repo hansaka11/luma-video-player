@@ -2,6 +2,7 @@
 
 import bisect
 import html
+import json
 import os
 import re
 
@@ -75,6 +76,100 @@ def parse_srt_vtt(text):
                     cues.append((_ms(*g[0:4]), _ms(*g[4:8]), clean_markup(body)))
                 break
     return cues
+
+
+# ---------------------------------------------------------------- YouTube captions
+_VTT_STAMP = re.compile(r"<\d{1,2}:\d{2}(?::\d{2})?[.,]\d{1,3}>")
+_VTT_CLASS = re.compile(r"</?c(?:\.[\w.-]+)?>", re.IGNORECASE)
+
+
+def _one_at_a_time(cues, min_ms=250):
+    """Trim each cue so it ends when the next begins (YouTube's rolling captions overlap)."""
+    out = []
+    for i, (start, end, body) in enumerate(cues):
+        if i + 1 < len(cues) and end > cues[i + 1][0]:
+            end = max(start + min_ms, cues[i + 1][0])
+        if end > start:
+            out.append((start, end, body))
+    return out
+
+
+def parse_json3(text):
+    """YouTube's json3 caption format -> cues. Used for both uploaded and auto-generated captions:
+    unlike the VTT version of auto captions it has no rolling duplicate lines."""
+    data = json.loads(text)
+    cues = []
+    for event in data.get("events") or []:
+        segs = event.get("segs")
+        if not segs:
+            continue
+        body = "".join(str(seg.get("utf8", "")) for seg in segs).strip()
+        if not body:
+            continue   # "\n" append events between lines
+        start = int(event.get("tStartMs", 0) or 0)
+        length = int(event.get("dDurationMs", 0) or 0) or 2500
+        cues.append((start, start + length, body))
+    cues.sort(key=lambda c: c[0])
+    # json3 text is plain text, not markup: escape it (clean_markup would drop "<friends>")
+    return [(s, e, html.escape(b, quote=False).replace("\n", "<br>")) for s, e, b in _one_at_a_time(cues)]
+
+
+def parse_youtube_vtt(text):
+    """WebVTT from YouTube. Auto captions carry per-word timestamps (<00:00:01.200><c>word</c>)
+    and repeat the previous line in every cue; both are removed here."""
+    cleaned = _VTT_CLASS.sub("", _VTT_STAMP.sub("", text))
+    cues = [c for c in parse_srt_vtt(cleaned) if c[1] - c[0] >= 40]
+    out, previous = [], []
+    for start, end, body in cues:
+        lines = [line for line in body.split("<br>") if line.strip()]
+        fresh = [line for line in lines if line not in previous] or lines
+        previous = lines
+        out.append((start, end, "<br>".join(fresh)))
+    out.sort(key=lambda c: c[0])
+    return _one_at_a_time(out)
+
+
+def parse_caption_text(text, ext):
+    ext = (ext or "").lower()
+    if ext == "json3":
+        return parse_json3(text)
+    if ext == "vtt":
+        return parse_youtube_vtt(text)
+    if ext in ("ass", "ssa"):
+        return sorted(parse_ass(text), key=lambda c: c[0])
+    return sorted(parse_srt_vtt(text), key=lambda c: c[0])
+
+
+_CAPTION_EXT_ORDER = ("json3", "vtt", "srt", "srv3", "ttml")
+_PARSEABLE = ("json3", "vtt", "srt")
+
+
+def _english_keys(tracks, auto):
+    keys = [k for k in tracks if k == "en" or k.lower().startswith(("en-", "en_"))]
+    def rank(key):
+        low = key.lower()
+        if auto:   # the original-language ASR track beats a machine translation into English
+            return (0 if low == "en-orig" else 1 if low == "en" else 2, low)
+        return (0 if low == "en" else 1 if low in ("en-us", "en-gb") else 2, low)
+    return sorted(keys, key=rank)
+
+
+def pick_caption_track(info):
+    """The English caption track to show for a YouTube video, from yt-dlp's info dict.
+
+    Uploaded subtitles win over auto-generated ones. Returns
+    {"url", "ext", "lang", "auto", "name"} or None."""
+    if not isinstance(info, dict):
+        return None
+    for source, auto in ((info.get("subtitles") or {}, False), (info.get("automatic_captions") or {}, True)):
+        for lang in _english_keys(source, auto):
+            formats = [f for f in (source.get(lang) or []) if isinstance(f, dict) and f.get("url")]
+            formats.sort(key=lambda f: _CAPTION_EXT_ORDER.index(f.get("ext")) if f.get("ext") in _CAPTION_EXT_ORDER else 99)
+            for fmt in formats:
+                if fmt.get("ext") in _PARSEABLE:
+                    label = fmt.get("name") or ("English (auto-generated)" if auto else "English")
+                    return {"url": fmt["url"], "ext": fmt["ext"], "lang": lang, "auto": auto, "name": label}
+    return None
 
 
 def parse_ass(text):

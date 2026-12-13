@@ -1,6 +1,7 @@
 """The main window: wires the widgets, overlays and playback together, and owns the app's state."""
 
 import locale
+import math
 import os
 import queue
 import sys
@@ -27,11 +28,15 @@ from .icons import make_app_icon
 from .immersive import ImmersiveMixin
 from .keys import bind_shortcuts
 from .layout import Veil
-from .motion import Glide, Motion
+from .motion import Glide, Motion, clamp, damp
 from .overlay import FloatingBar, FxOverlay, MiniProgress
 from .playback import PlaybackMixin
 from .stage import VideoSurface
+from .features import FeaturesMixin
+from .power import PowerMixin
 from .store import Library
+from .streams import chapters_from_info, chapters_from_mpv, is_real_title, is_stream_url, looks_like_url_junk, stream_titles
+from .subtitles import pick_caption_track
 from .subs_mixin import UNSET, SubtitleMixin
 from .theme import THEMES
 from .ui_build import BuildMixin
@@ -87,14 +92,18 @@ class MpvPlayerBackend(QObject):
     PlayingState = 1
     PausedState = 2
 
-    NoMedia = 0
-    LoadingMedia = 1
-    LoadedMedia = 2
-    StalledMedia = 3
-    BufferingMedia = 4
-    BufferedMedia = 5
-    EndOfMedia = 6
-    InvalidMedia = 7
+    # Same numbers as QMediaPlayer.MediaStatus: playback.py compares these statuses with the
+    # QMediaPlayer names. (They used to be one lower, so a finished file read as "buffered" and
+    # never advanced the playlist, while a broken file read as "finished".)
+    UnknownMediaStatus = 0
+    NoMedia = 1
+    LoadingMedia = 2
+    LoadedMedia = 3
+    StalledMedia = 4
+    BufferingMedia = 5
+    BufferedMedia = 6
+    EndOfMedia = 7
+    InvalidMedia = 8
 
     NoError = 0
     ResourceError = 1
@@ -110,6 +119,12 @@ class MpvPlayerBackend(QObject):
     error = pyqtSignal(int)
     metaDataChanged = pyqtSignal()
     videoAvailableChanged = pyqtSignal(bool)
+    tracksChanged = pyqtSignal()                 # mpv's track-list changed (audio / subtitle choice)
+    chaptersChanged = pyqtSignal(list)           # [(start_ms, end_ms, title), ...]
+    streamInfoReady = pyqtSignal(dict)           # yt-dlp info of the stream now loading (captions ...)
+    screenshotTaken = pyqtSignal(str, bool)      # (path, saved)
+    _streamInfo = pyqtSignal(int, dict)          # resolver thread -> GUI thread
+    _mpvChapters = pyqtSignal(list)              # mpv thread -> GUI thread
 
     def __init__(self, video_widget, parent=None):
         super().__init__(parent)
@@ -144,11 +159,15 @@ class MpvPlayerBackend(QObject):
         self._media_title = ""
         self._force_audio_only = False
         self._error_string = ""
+        self._chapters = []
+        self._stream_chapters = False   # True while the chapters came from yt-dlp (mpv has none for a CDN URL)
         self._shutting_down = False
         self._pos_pending = False
         self._position_pulse.connect(self._deliver_position)
         self._streamResolved.connect(self._on_stream_resolved)
         self._streamFailed.connect(self._on_stream_failed)
+        self._streamInfo.connect(self._on_stream_info)
+        self._mpvChapters.connect(self._on_mpv_chapters)
 
         wid = str(int(video_widget.winId()))
         ytdl_exe = find_ytdlp_executable()
@@ -173,6 +192,8 @@ class MpvPlayerBackend(QObject):
 
         self.mpv = mpv.MPV(**mpv_opts)
         self._cmd_queue = queue.Queue()
+        self._zoom_lock = threading.Lock()
+        self._zoom_pending = None
         self._cmd_thread = threading.Thread(
             target=self._command_worker, name="luma-mpv-cmd", daemon=True
         )
@@ -197,11 +218,26 @@ class MpvPlayerBackend(QObject):
             op = cmd[0]
             try:
                 if op == "load":
-                    _, target_url, gen, user_agent = cmd
+                    _, target_url, gen, user_agent, media_title = cmd
                     if gen != self._stream_gen or not self._active_file:
                         continue
                     if user_agent:
                         self.mpv.user_agent = user_agent
+                    # mpv names a URL after its last path segment ("videoplayback?expire=...");
+                    # pin the real title for streams and clear it again for local files
+                    try:
+                        self.mpv.force_media_title = media_title or ""
+                    except Exception:
+                        pass
+                    # aid/sid are options in mpv and would carry over to the next file:
+                    # every file starts with its default audio track and embedded subtitles off
+                    try:
+                        self.mpv.aid = "auto"
+                        self.mpv.sid = "no"
+                        if self._force_audio_only:
+                            self.mpv.vid = "no"     # audio-only YouTube: never decode a picture
+                    except Exception:
+                        pass
                     self.mpv.mute = False
                     self.mpv.pause = False
                     self.mpv.loadfile(target_url, "replace")
@@ -256,6 +292,54 @@ class MpvPlayerBackend(QObject):
                 elif op == "prop":
                     _, prop_name, prop_val = cmd
                     setattr(self.mpv, prop_name, prop_val)
+
+                elif op == "aspect":
+                    _, keep, override = cmd
+                    try:
+                        self.mpv.keepaspect = bool(keep)
+                    except Exception:
+                        pass
+                    try:
+                        self.mpv.video_aspect_override = override
+                    except Exception:
+                        # mpv before 0.33 spells "no override" as -1
+                        if override == "no":
+                            try:
+                                self.mpv.video_aspect_override = "-1"
+                            except Exception:
+                                pass
+
+                elif op == "zoom":
+                    # only the newest zoom / pan matters: a drag sends dozens, mpv applies the last
+                    with self._zoom_lock:
+                        value, self._zoom_pending = self._zoom_pending, None
+                    if value is not None:
+                        zoom, pan_x, pan_y = value
+                        self.mpv.video_zoom = math.log2(max(1.0, zoom))
+                        self.mpv.video_pan_x = float(pan_x)
+                        self.mpv.video_pan_y = float(pan_y)
+
+                elif op == "frame_step":
+                    _, forward, fallback_sec, gen = cmd
+                    if gen != self._stream_gen or not self._active_file:
+                        continue
+                    try:
+                        self.mpv.command("frame-step" if forward else "frame-back-step")
+                    except Exception:
+                        # no frame stepping in this build / stream: an exact seek by one frame
+                        self.mpv.pause = True
+                        self.mpv.seek(max(0.0, fallback_sec), "absolute+exact")
+
+                elif op == "screenshot":
+                    _, out_path = cmd
+                    saved = False
+                    try:
+                        # "video": the decoded frame at its own resolution, no subtitles, no OSD
+                        self.mpv.command("screenshot-to-file", out_path, "video")
+                        saved = os.path.isfile(out_path)
+                    except Exception:
+                        saved = False
+                    self.screenshotTaken.emit(out_path, saved)
             except Exception:
                 pass
 
@@ -342,6 +426,13 @@ class MpvPlayerBackend(QObject):
             if self._shutting_down:
                 return
             self._tracks = list(tracks) if tracks else []
+            self.tracksChanged.emit()
+
+        @self.mpv.property_observer("chapter-list")
+        def _on_chapter_list(_name, chapters):
+            if self._shutting_down:
+                return
+            self._mpvChapters.emit(list(chapters) if chapters else [])
 
         @self.mpv.event_callback("file-loaded")
         def _on_file_loaded(_event):
@@ -393,12 +484,26 @@ class MpvPlayerBackend(QObject):
     def _refresh_metadata(self):
         if not self._active_file or self._stopping:
             return
-        try:
-            title = self.mpv.media_title
-            if title and not str(title).startswith("http"):
-                self._media_title = str(title)
-        except Exception:
-            pass
+        if is_stream_url(self._path):
+            # For a stream mpv only knows the CDN URL, so its media-title is that URL's file
+            # name + query string. The registry (filled from yt-dlp) has the real title.
+            registered = stream_titles().title_for(self._path)
+            if registered:
+                self._media_title = registered
+            else:
+                try:
+                    title = str(self.mpv.media_title or "")
+                    if is_real_title(title):
+                        self._media_title = title
+                except Exception:
+                    pass
+        else:
+            try:
+                title = self.mpv.media_title
+                if title and not looks_like_url_junk(title):
+                    self._media_title = str(title)
+            except Exception:
+                pass
         try:
             dur = self.mpv.duration
             if dur is not None and dur > 0:
@@ -506,26 +611,31 @@ class MpvPlayerBackend(QObject):
         self._sample_rate = 0
         self._channels = ""
         self._fps = 0.0
+        self._chapters = []
+        self._stream_chapters = False
+        self.chaptersChanged.emit([])
+        self.tracksChanged.emit()
         self._status = self.LoadingMedia
         self.mediaStatusChanged.emit(self.LoadingMedia)
 
         if self._path.lower().startswith(("http://", "https://")):
             self._resolve_youtube_stream(gen, self._path)
         else:
-            self._enqueue_cmd(("load", self._path, gen, ""))
+            self._enqueue_cmd(("load", self._path, gen, "", ""))
 
     def _resolve_youtube_stream(self, gen, page_url):
         """Resolves direct YouTube stream URLs in Python (avoids external yt-dlp.exe path issues in .exe builds)."""
         try:
             import yt_dlp
         except Exception:
-            self._enqueue_cmd(("load", page_url, gen, ""))
+            self._enqueue_cmd(("load", page_url, gen, "", stream_titles().title_for(page_url)))
             return
 
         q = self._yt_quality
         audio_only = self._force_audio_only
         if audio_only or q == "audio":
-            fmt = "bestaudio/best"
+            # an audio-only stream (m4a / webm-opus); "best" is only a last resort for odd uploads
+            fmt = "bestaudio[vcodec=none]/bestaudio/best"
         elif q == "best":
             fmt = "bestvideo+bestaudio/best"
         else:
@@ -553,6 +663,13 @@ class MpvPlayerBackend(QObject):
                     info = info["entries"][0]
 
                 title = str((info or {}).get("title") or "")
+                # chapters and caption tracks ride along with the resolution (no second request)
+                self._streamInfo.emit(gen, {
+                    "page_url": page_url,
+                    "chapters": chapters_from_info(info),
+                    "caption": pick_caption_track(info),
+                    "title": title,
+                })
                 headers = (info or {}).get("http_headers") or {}
                 ua = str(headers.get("User-Agent") or "")
 
@@ -566,6 +683,11 @@ class MpvPlayerBackend(QObject):
                 else:
                     video_url = str((info or {}).get("url") or "")
 
+                # every URL of this stream (watch page, canonical page, CDN video + audio) -> title
+                stream_titles().register(
+                    title, page_url, (info or {}).get("webpage_url") or "",
+                    (info or {}).get("original_url") or "", video_url, audio_url,
+                )
                 if video_url:
                     self._streamResolved.emit(gen, video_url, audio_url, title, ua)
                 else:
@@ -579,16 +701,108 @@ class MpvPlayerBackend(QObject):
     def _on_stream_resolved(self, gen, video_url, audio_url, title, user_agent):
         if self._shutting_down or self._stopping or gen != self._stream_gen or not self._active_file:
             return
-        if title:
+        if is_real_title(title):
             self._media_title = title
+        title = self._media_title or stream_titles().title_for(self._path)
         self._pending_audio_url = audio_url or ""
-        self._enqueue_cmd(("load", video_url, gen, user_agent))
+        self._enqueue_cmd(("load", video_url, gen, user_agent, title))
 
     def _on_stream_failed(self, gen, fallback_url):
         if self._shutting_down or self._stopping or gen != self._stream_gen or not self._active_file:
             return
         self._pending_audio_url = ""
-        self._enqueue_cmd(("load", fallback_url, gen, ""))
+        self._enqueue_cmd(("load", fallback_url, gen, "", stream_titles().title_for(fallback_url)))
+
+    # ------------------------------------------------------------ chapters
+    def _on_stream_info(self, gen, data):
+        if self._shutting_down or gen != self._stream_gen or not self._active_file:
+            return
+        chapters = list(data.get("chapters") or [])
+        self._chapters = chapters
+        self._stream_chapters = bool(chapters)
+        self.chaptersChanged.emit(chapters)
+        self.streamInfoReady.emit(dict(data))
+
+    def _on_mpv_chapters(self, chapter_list):
+        if self._shutting_down or not self._active_file or self._stream_chapters:
+            return
+        chapters = chapters_from_mpv(chapter_list, int(self._duration_sec * 1000))
+        if chapters != self._chapters:
+            self._chapters = chapters
+            self.chaptersChanged.emit(chapters)
+
+    def chapters(self):
+        return list(self._chapters)
+
+    # ------------------------------------------------------------ tracks
+    def _tracks_of(self, kind):
+        out = []
+        for t in self._tracks:
+            if not isinstance(t, dict) or t.get("type") != kind:
+                continue
+            out.append({
+                "id": t.get("id"),
+                "title": str(t.get("title") or ""),
+                "lang": str(t.get("lang") or ""),
+                "codec": str(t.get("codec") or ""),
+                "channels": str(t.get("demux-channels") or t.get("audio-channels") or ""),
+                "selected": bool(t.get("selected")),
+                "external": bool(t.get("external")),
+                "default": bool(t.get("default")),
+                "forced": bool(t.get("forced")),
+            })
+        return out
+
+    def audioTracks(self):
+        return self._tracks_of("audio")
+
+    def subtitleTracks(self):
+        return self._tracks_of("sub")
+
+    def setAudioTrack(self, track_id):
+        self._enqueue_cmd(("prop", "aid", track_id if track_id is not None else "auto"))
+
+    def setSubtitleTrack(self, track_id):
+        """mpv draws embedded subtitles itself, on the picture; None switches them off."""
+        self._enqueue_cmd(("prop", "sid", track_id if track_id is not None else "no"))
+
+    def setSubtitleVisible(self, on):
+        self._enqueue_cmd(("prop", "sub_visibility", bool(on)))
+
+    # ------------------------------------------------------------ picture and screenshots
+    def setPictureAdjust(self, name, value):
+        """brightness / contrast / saturation, -100 .. +100 (done by mpv's video output)."""
+        if name in ("brightness", "contrast", "saturation"):
+            self._enqueue_cmd(("prop", name, int(max(-100, min(100, int(value))))))
+
+    def setAspectMode(self, kind, ratio=None):
+        """Picture shape: 'ratio' shows the video as if it had `ratio`, 'stretch' fills the
+        window without keeping the shape, anything else keeps the video's own shape."""
+        if kind == "ratio" and ratio:
+            override = "%.6f" % float(ratio)
+        else:
+            override = "no"
+        self._enqueue_cmd(("aspect", kind != "stretch", override))
+
+    def setZoomPan(self, zoom, pan_x, pan_y):
+        """mpv's own zoom (1.0 = none) and pan (fractions of the zoomed picture's size)."""
+        with self._zoom_lock:
+            first = self._zoom_pending is None
+            self._zoom_pending = (float(zoom), float(pan_x), float(pan_y))
+        if first:
+            self._enqueue_cmd(("zoom",))
+
+    def frameStep(self, forward=True, frame_ms=42):
+        """One frame forward / back (mpv pauses for it). `frame_ms` is the fallback seek size."""
+        if not self._active_file or self._stopping:
+            return
+        step = max(1, int(frame_ms)) / 1000.0
+        target = self._time_pos_sec + (step if forward else -step)
+        self._enqueue_cmd(("frame_step", bool(forward), target, self._stream_gen))
+
+    def screenshot(self, out_path):
+        """Save the current decoded frame (no overlays) as `out_path`; answers via screenshotTaken."""
+        self._enqueue_cmd(("screenshot", out_path))
 
     def play(self):
         if not self._active_file or self._stopping:
@@ -728,7 +942,7 @@ class MpvPlayerBackend(QObject):
             pass
 
 
-class VideoPlayer(BuildMixin, PlaybackMixin, SubtitleMixin, ImmersiveMixin, QMainWindow):
+class VideoPlayer(PowerMixin, FeaturesMixin, BuildMixin, PlaybackMixin, SubtitleMixin, ImmersiveMixin, QMainWindow):
     _applied_af = None        # the audio filter chain mpv currently has
     _eq_announced = None      # (enabled, preset) the last equalizer toast spoke about
 
@@ -778,6 +992,9 @@ class VideoPlayer(BuildMixin, PlaybackMixin, SubtitleMixin, ImmersiveMixin, QMai
         self._yt_history = []
         self._yt_current_item = None
         self._yt_current_title = ""
+        # one registry: YouTube watch URL / resolved googlevideo URL -> clean title (see streams.py)
+        self._stream_titles = stream_titles()
+        self._stream_titles.changed.connect(self._on_stream_titles_changed)
 
         # ---- build UI first so video_widget is parented inside VideoHost before winId() is queried
         self.video_widget = VideoSurface()
@@ -835,13 +1052,24 @@ class VideoPlayer(BuildMixin, PlaybackMixin, SubtitleMixin, ImmersiveMixin, QMai
         # ---- windows that float above the picture
         self.fx = FxOverlay(self, self.overlay_area, self.video_rect)
         self.float_bar = FloatingBar(self)
+        self.float_bar.installEventFilter(self)
         self.mini_progress = MiniProgress(self)
         self.veil = Veil(self.centralWidget())
+
+        # ---- beat-synced Liquid Glass rim state (runs only while fullscreen FloatingBar is visible)
+        self._fb_beat_level = 0.0
+        self._fb_beat_timer = self._timer(33, self._tick_float_bar_beat)
+        for _sig_name in ("levelChanged", "beatChanged", "energyChanged", "audioLevelChanged"):
+            _sig = getattr(self.visualizer, _sig_name, None)
+            if _sig is not None and hasattr(_sig, "connect"):
+                _sig.connect(self._on_visualizer_beat_signal)
+                break
 
         # ---- timers
         self.fs_timer = self._timer(2500, self.hide_fs_controls, once=True)
         self.mouse_poll = self._timer(80, self.poll_mouse)
-        self.click_timer = self._timer(220, self.toggle_playback, once=True)
+        # a single click: play / pause (a double-click cancels it and toggles full screen)
+        self.click_timer = self._timer(220, self._on_stage_click, once=True)
         self._save_timer = self._timer(5000, self._save_resume)
         self._busy_timer = self._timer(250, lambda: self.play_button.set_busy(True), once=True)
         self._cover_timer = self._timer(900, self._release_cover, once=True)
@@ -865,6 +1093,7 @@ class VideoPlayer(BuildMixin, PlaybackMixin, SubtitleMixin, ImmersiveMixin, QMai
             surface.double_clicked.connect(self._video_double_click)
             surface.context_requested.connect(self.show_main_menu)
             surface.wheeled.connect(lambda steps: self.nudge_volume(steps * 5))
+        self.init_features()   # resume prompt, mini player, picture, screenshots, chapters, captions ...
         self.shortcuts = bind_shortcuts(self)
 
         # ---- Stop button එක UI එකෙන් සම්පූර්ණයෙන්ම ඉවත් කිරීම
@@ -911,6 +1140,92 @@ class VideoPlayer(BuildMixin, PlaybackMixin, SubtitleMixin, ImmersiveMixin, QMai
                 tip = btn.toolTip().strip().lower()
                 if obj_name in ("stop", "stop_button", "btn_stop") or tip.startswith("stop"):
                     self._detach_and_hide_widget(btn)
+
+    # ------------------------------------------------------------ beat-synced Liquid Glass rim
+    def _push_float_bar_audio_level(self, level):
+        fb = getattr(self, "float_bar", None)
+        if fb is None:
+            return
+        lvl = clamp(float(level))
+        if hasattr(fb, "set_audio_level"):
+            fb.set_audio_level(lvl)
+        elif hasattr(fb, "set_beat"):
+            fb.set_beat(lvl)
+
+    def _on_visualizer_beat_signal(self, level):
+        self._fb_beat_level = clamp(float(level))
+        if getattr(self, "float_bar", None) is not None and self.float_bar.isVisible():
+            self._push_float_bar_audio_level(self._fb_beat_level)
+
+    def _read_visualizer_beat(self):
+        vis = getattr(self, "visualizer", None)
+        if vis is None or not vis.isVisible():
+            return None
+        for attr in ("bass_level", "beat_level", "current_level", "energy", "_bass", "_energy"):
+            val = getattr(vis, attr, None)
+            if isinstance(val, (int, float)):
+                return clamp(float(val))
+        for bars_attr in ("bars", "_bars", "_levels", "_heights"):
+            bars = getattr(vis, bars_attr, None)
+            if isinstance(bars, (list, tuple)) and bars:
+                bass_bins = [float(x) for x in bars[:6] if isinstance(x, (int, float))]
+                if bass_bins:
+                    peak = max(bass_bins)
+                    avg = sum(bass_bins) / len(bass_bins)
+                    return clamp(0.62 * peak + 0.38 * avg)
+        return None
+
+    def _update_float_bar_beat_state(self):
+        fb = getattr(self, "float_bar", None)
+        mp = getattr(self, "media_player", None)
+        should_run = bool(
+            fb is not None
+            and fb.isVisible()
+            and Motion.enabled
+            and mp is not None
+            and mp.state() == MpvPlayerBackend.PlayingState
+        )
+        if should_run:
+            if not self._fb_beat_timer.isActive():
+                self._fb_beat_timer.start()
+        else:
+            if self._fb_beat_timer.isActive():
+                self._fb_beat_timer.stop()
+            self._fb_beat_level = 0.0
+            self._push_float_bar_audio_level(0.0)
+
+    def _tick_float_bar_beat(self):
+        fb = getattr(self, "float_bar", None)
+        mp = getattr(self, "media_player", None)
+        if (
+            fb is None
+            or not fb.isVisible()
+            or not Motion.enabled
+            or mp is None
+            or mp.state() != MpvPlayerBackend.PlayingState
+        ):
+            self._update_float_bar_beat_state()
+            return
+
+        live = self._read_visualizer_beat()
+        if live is not None:
+            target = live
+        else:
+            # Timeline-locked harmonic pulse for video / YouTube playback
+            t = (mp.position() / 1000.0) * max(0.25, float(self.speed))
+            pulse = (
+                0.52 * (0.5 + 0.5 * math.sin(t * 4.4))
+                + 0.30 * (0.5 + 0.5 * math.sin(t * 8.8 + 0.7))
+                + 0.18 * (0.5 + 0.5 * math.cos(t * 2.2))
+            )
+            target = clamp(pulse ** 1.35)
+
+        self._fb_beat_level = damp(self._fb_beat_level, target, 16.0, 0.033)
+        self._push_float_bar_audio_level(self._fb_beat_level)
+
+    def playback_state_changed(self, state):
+        super().playback_state_changed(state)
+        self._update_float_bar_beat_state()
 
     # ------------------------------------------------------------ stream transport overrides
     def _is_stream_active(self):
@@ -999,6 +1314,8 @@ class VideoPlayer(BuildMixin, PlaybackMixin, SubtitleMixin, ImmersiveMixin, QMai
         self._vis_path = ""
         self._yt_current_item = None
         self._yt_current_title = ""
+        if self.fx is not None:
+            self.fx.title = ""
         self.setWindowTitle(f"{APP_NAME} v{APP_VERSION}")
         self._set_header_title("Nothing playing")
         self.info_label.setText("")
@@ -1113,14 +1430,8 @@ class VideoPlayer(BuildMixin, PlaybackMixin, SubtitleMixin, ImmersiveMixin, QMai
         parts = []
         native = QSize()
         try:
-            if mp._path.lower().startswith(("http://", "https://")):
-                display_title = mp._media_title or self._yt_current_title
-                if display_title:
-                    self.setWindowTitle(f"{display_title} - {APP_NAME}")
-                    self._set_header_title(display_title)
-                    if mp.isAudioOnly() and hasattr(self, "visualizer"):
-                        self.visualizer.track_title = display_title
-                        self.visualizer.update()
+            if is_stream_url(mp._path):
+                self._apply_stream_title()
 
             if mp.isAudioOnly():
                 ainfo = mp.audioInfo()
@@ -1156,30 +1467,75 @@ class VideoPlayer(BuildMixin, PlaybackMixin, SubtitleMixin, ImmersiveMixin, QMai
             self.yt_dialog.search_input.setFocus(Qt.ActiveWindowFocusReason)
 
     def _on_youtube_stream_requested(self, url, title, quality, enqueue):
+        # a real title from the search results / URL lookup is registered for the watch URL, so
+        # every view (header, playlist, visualizer, full screen title) can find it again
+        self._stream_titles.register(title, url)
         if enqueue and self.media_player._active_file and not self.media_player._stopped:
             self._yt_queue.append((url, title, quality))
-            self.toast(f"Added to queue: {title} ({len(self._yt_queue)} waiting)")
+            shown = self.display_title(url, fallback=title)
+            self.toast(f"Added to queue: {shown} ({len(self._yt_queue)} waiting)")
             return
 
         self._play_youtube_item(url, title, quality, record_history=True)
+
+    # ------------------------------------------------------------ stream titles
+    def _current_stream_title(self):
+        """The clean title of the stream now loaded (never its URL)."""
+        mp = self.media_player
+        fallback = mp._media_title if is_real_title(mp._media_title) else self._yt_current_title
+        return self.display_title(mp._path, fallback=fallback)
+
+    def _apply_stream_title(self, title=None):
+        """Push the current stream's title to every place that shows it."""
+        mp = self.media_player
+        if self._yt_current_item is None or not is_stream_url(mp._path):
+            return
+        title = title or self._current_stream_title()
+        if not title:
+            return
+        url, _old, quality = self._yt_current_item
+        self._yt_current_item = (url, title, quality)
+        self._yt_current_title = title
+        self.setWindowTitle(f"{title} - {APP_NAME}")
+        self._set_header_title(title)
+        if self.fx is not None:
+            self.fx.title = title
+            self.fx.update()
+        if hasattr(self, "visualizer") and self._vis_path and self.visualizer.track_title != title:
+            self.visualizer.track_title = title
+            self.visualizer.update()
+        if self._vis_path and hasattr(self, "audio_stage"):   # an audio-only stream
+            self.audio_stage.set_track(title, self.audio_stage.meta())
+
+    def _on_stream_titles_changed(self):
+        """yt-dlp (search, URL lookup or stream resolution) reported a title on some thread."""
+        self._apply_stream_title()
+        if hasattr(self, "refresh_stream_titles"):
+            self.refresh_stream_titles()
 
     def _play_youtube_item(self, url, title, quality, record_history=True):
         if record_history and self._yt_current_item is not None and self._is_stream_active():
             self._yt_history.append(self._yt_current_item)
 
-        self._yt_current_item = (url, title, quality)
-        self._yt_current_title = title or "YouTube Stream"
+        self._stream_titles.register(title, url)
+        self._reset_stream_extras()   # the previous item's captions and chapters
+        self._cancel_resume_offer()
+        shown = self.display_title(url, fallback=title)
+        self._yt_current_item = (url, shown, quality)
+        self._yt_current_title = shown
         self._vis_path = ""
-        self.setWindowTitle(f"{self._yt_current_title} - {APP_NAME}")
-        self._set_header_title(self._yt_current_title)
+        self.setWindowTitle(f"{shown} - {APP_NAME}")
+        self._set_header_title(shown)
+        if self.fx is not None:
+            self.fx.title = shown
 
         self.media_player.setYouTubeQuality(quality)
-        self.toast(f"Loading YouTube: {self._yt_current_title}...")
+        self.toast(f"Loading YouTube: {shown}...")
         self.media_player.setMedia(url)
 
         if quality == "audio" and hasattr(self, "visualizer"):
             self._vis_path = url
-            self.visualizer.set_track(url, title=self._yt_current_title)
+            self.visualizer.set_track(url, title=shown)
             self._ensure_visualizer_visible()
             self.visualizer.update_playback_state(True, 0.0, self.speed)
         else:
@@ -1188,6 +1544,9 @@ class VideoPlayer(BuildMixin, PlaybackMixin, SubtitleMixin, ImmersiveMixin, QMai
             QTimer.singleShot(50, self._fit_video_surface)
 
     def _on_stream_status_changed(self, status):
+        if status == MpvPlayerBackend.EndOfMedia and self._sleep_hold_end:
+            self._sleep_hold_end = False   # the sleep timer ended playback here: do not start the next item
+            return
         if status == MpvPlayerBackend.EndOfMedia and self._yt_queue:
             next_url, next_title, next_quality = self._yt_queue.pop(0)
             QTimer.singleShot(
@@ -1419,11 +1778,8 @@ class VideoPlayer(BuildMixin, PlaybackMixin, SubtitleMixin, ImmersiveMixin, QMai
         if mp.isAudioOnly() and mp._active_file and mp._path:
             if self._vis_path != mp._path:
                 self._vis_path = mp._path
-                custom_title = (
-                    self._yt_current_title
-                    if mp._path.lower().startswith(("http://", "https://"))
-                    else None
-                )
+                # streams: the registered title, never the URL; local files: the visualizer's own name
+                custom_title = self._current_stream_title() if is_stream_url(mp._path) else None
                 self.visualizer.set_track(mp._path, title=custom_title)
             self._ensure_visualizer_visible()
             is_playing = mp.state() == MpvPlayerBackend.PlayingState
@@ -1478,10 +1834,14 @@ class VideoPlayer(BuildMixin, PlaybackMixin, SubtitleMixin, ImmersiveMixin, QMai
     def toggle_animations(self):
         Motion.set_enabled(not Motion.enabled)
         self.settings.setValue("animations", Motion.enabled)
+        self._update_float_bar_beat_state()
         self.toast("Smooth animations %s" % ("on" if Motion.enabled else "off"))
 
     def _video_double_click(self):
         self.click_timer.stop()
+        if self._mini:
+            self.exit_mini_player()     # in the corner player a double-click means "back to the window"
+            return
         self.toggle_fullscreen()
 
     # ------------------------------------------------------------ drag and drop
@@ -1515,6 +1875,11 @@ class VideoPlayer(BuildMixin, PlaybackMixin, SubtitleMixin, ImmersiveMixin, QMai
             mp = getattr(self, "media_player", None)
             if mp is not None and mp._active_file and mp._path:
                 QTimer.singleShot(0, self._ensure_visualizer_visible)
+        elif obj is getattr(self, "float_bar", None) and event.type() in (
+            QEvent.Show,
+            QEvent.Hide,
+        ):
+            self._update_float_bar_beat_state()
         return super().eventFilter(obj, event)
 
     def showEvent(self, event):
@@ -1551,11 +1916,14 @@ class VideoPlayer(BuildMixin, PlaybackMixin, SubtitleMixin, ImmersiveMixin, QMai
                 QTimer.singleShot(0, self.sync_overlays)
 
     def closeEvent(self, event):
+        self.shutdown_features()   # (stores the real window size if the mini player is up)
         self._save_resume()
         self.library.flush()
-        if not self.isFullScreen():
+        if not self.isFullScreen() and not self._mini:
             self.settings.setValue("geometry", self.saveGeometry())
         keep_awake(False)
+        if hasattr(self, "_fb_beat_timer"):
+            self._fb_beat_timer.stop()
         if hasattr(self, "yt_dialog"):
             self.yt_dialog.close()
         if hasattr(self, "eq_dialog"):
@@ -1587,6 +1955,9 @@ class VideoPlayer(BuildMixin, PlaybackMixin, SubtitleMixin, ImmersiveMixin, QMai
 
 def main(argv=None):
     argv = list(sys.argv if argv is None else argv)
+    # libmpv needs one native child window (the video surface). Without this flag Qt would turn
+    # that surface's siblings native as well, creating extra HWNDs during start-up.
+    QApplication.setAttribute(Qt.AA_DontCreateNativeWidgetSiblings, True)
     QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
     QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
     try:

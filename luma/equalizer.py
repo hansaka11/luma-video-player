@@ -34,6 +34,8 @@ EQ_BANDS = [
     (16000, "16K"),
 ]
 
+NIGHT_PRESET = "Night Mode (Dialogue Boost)"
+
 BUILTIN_PRESETS = {
     "Flat": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
     "Bass Boost": [7.5, 6.0, 4.0, 1.5, 0.0, 0.0, 0.0, 0.5, 1.0, 1.5],
@@ -45,6 +47,9 @@ BUILTIN_PRESETS = {
     "Classical": [4.0, 3.0, 2.0, 0.5, -1.0, -1.0, 0.5, 2.5, 3.5, 4.5],
     "Jazz": [3.5, 2.5, 1.0, 2.0, -1.5, -1.5, 0.5, 2.0, 3.5, 4.0],
     "Cinema / Movie": [6.0, 4.5, 2.0, -1.0, 0.5, 2.5, 3.5, 2.0, 3.5, 4.5],
+    # late-night films: the 60-170 Hz boom (explosions, score) comes down, the 1-4 kHz speech
+    # band comes up, so dialogue is clear at a volume that will not wake the house
+    NIGHT_PRESET: [-3.0, -6.0, -5.0, -1.5, 0.5, 3.0, 4.5, 3.5, 0.5, -1.0],
 }
 
 
@@ -828,6 +833,37 @@ class AudioEqualizerDialog(QDialog):
         self._updating_ui = False
         self._emit_change(immediate=True)
         self.curve_widget.pulse_wave()
+
+    def current_preset(self):
+        return self.preset_combo.currentText()
+
+    def apply_preset(self, name):
+        """Pick a preset from code (the menu's Night Mode): turns the EQ on if it was bypassed."""
+        idx = self.preset_combo.findText(name)
+        if idx < 0:
+            return False
+        if not self.power_btn.isChecked():
+            self._updating_ui = True
+            self.power_btn.setChecked(True)
+            self.power_btn.setText("EQ ON")
+            self._updating_ui = False
+        if self.preset_combo.currentIndex() == idx:
+            self._on_preset_selected(name)       # re-apply: the sliders may have been moved since
+        else:
+            self.preset_combo.setCurrentIndex(idx)   # -> _on_preset_selected
+        return True
+
+    def set_gains(self, gains):
+        """Put back exact band gains (a "Custom" curve), as if the sliders had been moved."""
+        if not isinstance(gains, (list, tuple)) or len(gains) != len(EQ_BANDS):
+            return
+        self._updating_ui = True
+        for slider, g in zip(self.band_sliders, gains):
+            slider.setValue(int(round(max(-12.0, min(12.0, float(g))) * 10)))
+        self.preset_combo.setCurrentIndex(0)   # "Custom"
+        self._update_delete_btn_state()
+        self._updating_ui = False
+        self._emit_change(immediate=True)
 
     def _save_new_preset(self):
         name, ok = QInputDialog.getText(

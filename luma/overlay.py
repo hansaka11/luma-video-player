@@ -3,40 +3,42 @@
 A native video surface always paints over ordinary child widgets, so anything that
 has to sit on top of the picture is its own see-through top-level window:
 
-  FloatingBar  - the control bar in full screen (springs in and fades out)
-  FxOverlay    - on-screen feedback: play/pause pulse, seek ripples, volume and toast
-                 pills, the fade-in from black, the full screen title
-  FadeWindow   - a picture that never changes (the dim behind a sheet, the old theme during a
-                 cross-fade) and fades by window opacity, so the desktop compositor does the work
-  TimeBubble   - the time that glides along with the mouse over the seek bar
-  MiniProgress - a hairline progress strip along the bottom edge in full screen
-
-These are translucent windows, so every repaint costs a full-size blend on the desktop
-compositor. FxOverlay therefore repaints only the small rectangle an effect actually
-occupies (plus where it was a frame ago), not the whole screen-sized window, and anything that
-covers the whole window fades through a FadeWindow instead of being repainted every frame.
+  FloatingBar             - the Liquid Glass control bar in full screen (springs in and fades out)
+  FloatingSubtitleOverlay - click-through cinema subtitles that float over the picture without
+                            resizing the video and lift smoothly above FloatingBar
+  FxOverlay               - on-screen feedback: play/pause pulse, seek ripples, volume and toast
+                            pills, the fade-in from black, the full screen title
+  FadeWindow              - a picture that never changes (the dim behind a sheet, the old theme during a
+                            cross-fade) and fades by window opacity, so the desktop compositor does the work
+  TimeBubble              - the time that glides along with the mouse over the seek bar
+  MiniProgress            - a hairline progress strip along the bottom edge in full screen
 """
 
 import math
+import re
+from collections import OrderedDict
 
-from PyQt5.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, pyqtSignal
+from PyQt5.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, QSizeF, Qt, pyqtSignal
 from PyQt5.QtGui import (
     QColor,
     QFont,
     QFontMetrics,
     QGuiApplication,
+    QImage,
     QLinearGradient,
     QPainter,
     QPainterPath,
     QPen,
     QPixmap,
     QRadialGradient,
+    QTextDocument,
+    QTextOption,
 )
 from PyQt5.QtWidgets import QApplication, QVBoxLayout, QWidget
 
 from .icons import paint_icon
 from .motion import Ease, Glide, Motion, Spring, Ticker, clamp, damp, ease_in, ease_out, lerp, spring_response
-from .theme import col, rpx, ui_font
+from .theme import GLASS_ALPHA, GLASS_MILK, GLASS_SMOKE, SUBTITLE_FONT, col, is_light, rpx, ui_font
 
 # a window that never takes focus or clicks
 GHOST_FLAGS = (
@@ -74,11 +76,7 @@ _SHADOWS = {}
 
 
 def soft_shadow(p, rect, radius, strength=1.0, spread=5, drop=3):
-    """A soft drop shadow under a rounded rect, no graphics effects needed.
-
-    The shadow is made of a few layered rounded rects; they are painted once per size and the
-    picture is reused (sizes round up to a multiple of 8 px, so a pill that grows does not
-    make a new picture for every pixel it grows)."""
+    """A soft drop shadow under a rounded rect, no graphics effects needed."""
     dpr = p.device().devicePixelRatioF()
     w = max(8, int(math.ceil(rect.width() / 8.0)) * 8)
     h = max(8, int(math.ceil(rect.height() / 8.0)) * 8)
@@ -86,7 +84,7 @@ def soft_shadow(p, rect, radius, strength=1.0, spread=5, drop=3):
     key = (w, h, int(round(radius)), strength, spread, drop, dpr)
     picture = _SHADOWS.get(key)
     if picture is None:
-        if len(_SHADOWS) > 40:
+        if len(_SHADOWS) > 48:
             _SHADOWS.clear()
         picture = QPixmap(int((w + 2 * pad) * dpr), int((h + 2 * pad) * dpr))
         picture.setDevicePixelRatio(dpr)
@@ -103,73 +101,610 @@ def soft_shadow(p, rect, radius, strength=1.0, spread=5, drop=3):
     p.drawPixmap(QPointF(rect.center().x() - w / 2.0 - pad, rect.center().y() - h / 2.0 - pad), picture)
 
 
+def glass_shadow(p, rect, radius, strength=1.0):
+    """Multi-layered ambient shadow for a glass surface: a wide, faint ambient pool plus a tight
+    contact shadow. Both layers are cached pixmaps, so this costs two blits per paint."""
+    soft_shadow(p, rect, radius, 0.85 * strength, 16, 9)
+    soft_shadow(p, rect, radius, 1.15 * strength, 4, 2)
+
+
+# ---------------------------------------------------------------- Liquid Glass
+class GlassMode:
+    """Whether the player is in full screen / cinema mode. Surfaces that exist in both modes
+    (HUD pills, the time bubble, popups) switch to their Liquid Glass look while this is on.
+    Set by ImmersiveMixin._set_immersive; every glass cache key includes it."""
+
+    immersive = False
+
+    @classmethod
+    def set_immersive(cls, on):
+        cls.immersive = bool(on)
+
+
+_GLASS = OrderedDict()
+_GLASS_LIMIT = 48
+
+
+def glass_surface(w, h, radius, dpr=1.0, alpha=None, rim=True, accent=None, light=None):
+    """A cached Liquid Glass card of logical size w x h (a QPixmap with devicePixelRatio = dpr).
+
+    Layers, back to front:
+      1. translucent smoked obsidian base (frosted milk on light themes, so dark text stays legible)
+      2. chromatic refraction: a diagonal gradient tinted with the theme accent
+      3. top meniscus: a curved specular highlight over the top ~22 % of the card
+      4. bottom caustic: a faint accent bounce light along the lower edge
+      5. a dark 1 px outer edge (keeps the card readable over bright scenes)
+      6. optional 1 px inner specular rim: white at the top, fading into an accent glow at the bottom
+
+    Everything is painted once per (size, radius, accent, tone, dpr) and reused; nothing here runs
+    per frame unless the size itself changes."""
+    if accent is None:
+        accent = col("accent")
+    if light is None:
+        light = is_light()
+    if alpha is None:
+        alpha = GLASS_ALPHA["hud"]
+    w = max(4, int(math.ceil(w)))
+    h = max(4, int(math.ceil(h)))
+    dpr = max(1.0, float(dpr))
+    key = (w, h, round(float(radius), 2), accent.rgba(), bool(light), int(alpha), bool(rim), round(dpr, 3))
+    pix = _GLASS.get(key)
+    if pix is not None:
+        _GLASS.move_to_end(key)
+        return pix
+
+    pix = QPixmap(int(math.ceil(w * dpr)), int(math.ceil(h * dpr)))
+    pix.setDevicePixelRatio(dpr)
+    pix.fill(Qt.transparent)
+    q = QPainter(pix)
+    q.setRenderHint(QPainter.Antialiasing)
+
+    ar, ag, ab = accent.red(), accent.green(), accent.blue()
+    rect = QRectF(0.5, 0.5, w - 1.0, h - 1.0)
+    radius = max(1.0, min(float(radius), rect.height() / 2.0, rect.width() / 2.0))
+    shape = QPainterPath()
+    shape.addRoundedRect(rect, radius, radius)
+    q.setClipPath(shape)
+
+    # 1. base
+    if light:
+        r, g, b = GLASS_MILK
+        q.fillRect(rect, QColor(r, g, b, min(238, int(alpha) + 62)))
+    else:
+        r, g, b = GLASS_SMOKE
+        q.fillRect(rect, QColor(r, g, b, int(alpha)))
+
+    # 2. chromatic refraction (diagonal, accent tinted)
+    chroma = QLinearGradient(rect.topLeft(), rect.bottomRight())
+    if light:
+        chroma.setColorAt(0.00, QColor(ar, ag, ab, 20))
+        chroma.setColorAt(0.45, QColor(255, 255, 255, 34))
+        chroma.setColorAt(1.00, QColor(ar, ag, ab, 14))
+    else:
+        chroma.setColorAt(0.00, QColor(ar, ag, ab, 34))
+        chroma.setColorAt(0.40, QColor(255, 255, 255, 9))
+        chroma.setColorAt(0.62, QColor(255, 255, 255, 0))
+        chroma.setColorAt(1.00, QColor(ar, ag, ab, 26))
+    q.fillRect(rect, chroma)
+
+    # 3. top meniscus: the lower edge of a wide ellipse gives the highlight a soft curved bottom
+    mh = max(5.0, min(rect.height() * 0.23, 44.0))
+    lens = QRectF(rect.left() - rect.width() * 0.2, rect.top() - mh * 2.0, rect.width() * 1.4, mh * 3.0)
+    gloss = QLinearGradient(QPointF(0.0, rect.top()), QPointF(0.0, rect.top() + mh))
+    top_a = 165 if light else 74
+    gloss.setColorAt(0.00, QColor(255, 255, 255, top_a))
+    gloss.setColorAt(0.55, QColor(255, 255, 255, int(top_a * 0.38)))
+    gloss.setColorAt(1.00, QColor(255, 255, 255, 0))
+    q.setPen(Qt.NoPen)
+    q.setBrush(gloss)
+    q.drawEllipse(lens)
+
+    # 4. bottom caustic bounce
+    floor = QLinearGradient(QPointF(0.0, rect.bottom() - rect.height() * 0.32), QPointF(0.0, rect.bottom()))
+    floor.setColorAt(0.0, QColor(ar, ag, ab, 0))
+    floor.setColorAt(1.0, QColor(ar, ag, ab, 16 if light else 22))
+    q.fillRect(rect, floor)
+    q.setClipping(False)
+
+    # 5. outer edge
+    q.setBrush(Qt.NoBrush)
+    q.setPen(QPen(QColor(0, 0, 0, 44 if light else 72), 1.0))
+    q.drawRoundedRect(rect, radius, radius)
+
+    # 6. inner specular rim
+    if rim:
+        paint_glass_rim(q, rect, radius, accent, 0.0, light)
+
+    q.end()
+    _GLASS[key] = pix
+    while len(_GLASS) > _GLASS_LIMIT:
+        _GLASS.popitem(last=False)
+    return pix
+
+
+def paint_glass_rim(p, rect, radius, accent=None, level=0.0, light=None):
+    """The crisp 1 px inner rim: a bright specular line at the top that turns into a theme-tinted
+    glow at the bottom. `level` (0..1) brightens it for the beat-reactive FloatingBar."""
+    if accent is None:
+        accent = col("accent")
+    if light is None:
+        light = is_light()
+    lvl = clamp(level)
+    inner = QRectF(rect).adjusted(1.0, 1.0, -1.0, -1.0)
+    inner_r = max(1.0, radius - 1.0)
+    ar, ag, ab = accent.red(), accent.green(), accent.blue()
+    rim = QLinearGradient(QPointF(0.0, inner.top()), QPointF(0.0, inner.bottom()))
+    rim.setColorAt(0.00, QColor(255, 255, 255, int(min(255, (215 if light else 140) + 75 * lvl))))
+    rim.setColorAt(0.30, QColor(255, 255, 255, int((70 if light else 34) + 40 * lvl)))
+    rim.setColorAt(0.70, QColor(ar, ag, ab, int(28 + 95 * lvl)))
+    rim.setColorAt(1.00, QColor(ar, ag, ab, int(min(255, (70 if light else 88) + 135 * lvl))))
+    p.save()
+    p.setBrush(Qt.NoBrush)
+    p.setPen(QPen(rim, 1.0 + 0.5 * lvl))
+    p.drawRoundedRect(inner, inner_r, inner_r)
+    p.restore()
+
+
+def glass_text_colors():
+    """(text, muted, track) colours that read well on the glass of the current theme."""
+    if is_light():
+        return col("text"), col("muted"), QColor(0, 0, 0, 40)
+    return QColor(246, 246, 250), QColor(206, 210, 222, 210), QColor(255, 255, 255, 48)
+
+
 def _now():
     return Motion.clock().time()
 
 
-# ---------------------------------------------------------------- full screen control bar
-class FloatingBar(QWidget):
-    """Frameless window that holds the control bar above the video in full screen."""
+# ---------------------------------------------------------------- floating cinema subtitle overlay
+def _subtitle_font(px):
+    families = [f.strip().strip('"') for f in SUBTITLE_FONT.split(",")]
+    font = QFont()
+    font.setFamilies([f for f in families if f and f not in ("sans-serif", "serif", "monospace")])
+    font.setPixelSize(int(px))
+    font.setWeight(QFont.DemiBold)
+    font.setStyleStrategy(QFont.PreferAntialias)
+    return font
 
+
+class FloatingSubtitleOverlay(QWidget):
+    """Click-through top-level overlay that renders subtitles directly over the video picture.
+
+    It is never part of a layout, so toggling subtitles (C) cannot resize or shift the video:
+    the picture keeps its exact aspect ratio in every mode. In full screen / cinema mode it rests
+    near the bottom edge and glides up in step with FloatingBar's spring (`progress`) far enough
+    to clear both the bar and the TimeBubble that floats above the seek bar.
+
+    The cue is rendered once into a cached QPixmap (dark perimeter outline + soft drop shadow +
+    white text), with generous top/bottom padding so Sinhala and other complex-script vowel signs
+    above and below the line are never clipped."""
+
+    PAD_X = 18
+    PAD_TOP = 12       # minimum; grows with the font size (Sinhala signs that sit above the line)
+    PAD_BOTTOM = 16    # minimum; grows with the font size (descenders, stacked vowel signs, shadow)
+    REST_IMMERSIVE = 28   # px between the bottom edge and the text when FloatingBar is hidden
+    REST_WINDOWED = 14
+    BAR_CLEAR = 38        # px kept above FloatingBar's card when it is revealed
+    BUBBLE_CLEAR = 10     # px kept above the TimeBubble pill
+
+    def __init__(self, host):
+        super().__init__(host, cover_flags())
+        _ghost(self)
+        self._host = host
+        self._html = ""
+        self._px = 24
+        self._enabled = False
+        self._pix = None
+        self._pix_key = None
+        self._max_w = 240
+        self._alpha_val = -1
+        self._fade = Glide(0.0, self)
+        self._fade.changed.connect(self._on_fade)
+        host.installEventFilter(self)
+
+    # ------------------------------------------------------------ host tracking
+    def eventFilter(self, obj, event):
+        if obj is self._host:
+            etype = event.type()
+            if etype in (QEvent.Move, QEvent.Resize):
+                self.reposition()
+            elif etype == QEvent.Show:
+                self._sync_visibility()
+            elif etype == QEvent.Hide:
+                self.hide()
+            elif etype == QEvent.WindowStateChange:
+                if self._host.isMinimized():
+                    self.hide()
+                else:
+                    self._sync_visibility()
+        return super().eventFilter(obj, event)
+
+    def _can_show(self):
+        host = self._host
+        return host.isVisible() and not host.isMinimized()
+
+    def _sync_visibility(self):
+        """After the host comes back (shown, restored), put a cue that is still current back up."""
+        if not self._can_show():
+            self.hide()
+            return
+        if self._enabled and self._html:
+            self.reposition()
+            if not self.isVisible():
+                self._fade.set(1.0)
+                self._present()
+        else:
+            self.reposition()
+
+    def keep_on_top(self):
+        """Raise above the other overlay windows, unless a popup or a dimmed sheet is open (the
+        subtitles must not jump in front of the shortcut sheet or the playlist)."""
+        if not self.isVisible():
+            return
+        if QApplication.activePopupWidget() is not None:
+            return
+        fx = getattr(self._host, "fx", None)
+        scrim = getattr(fx, "scrim", None) if fx is not None else None
+        if scrim is not None and scrim.value > 0.01:
+            return
+        self.raise_()
+
+    # ------------------------------------------------------------ API
+    def show_strip(self, on, animate=True):
+        self._enabled = bool(on)
+        if not self._enabled:
+            if animate and Motion.enabled and self.isVisible():
+                self._fade.to(0.0, Motion.FAST)   # the last cue fades out from its cached picture
+            else:
+                self._fade.set(0.0)
+                self._alpha_val = -1
+                self.hide()
+            return
+
+        if not self._html or not self._can_show():
+            self._fade.set(1.0)
+            self.hide()
+            return
+
+        self.reposition()
+        if animate and Motion.enabled and not self.isVisible():
+            self._fade.set(0.0)
+            self._present()
+            self._fade.to(1.0, Motion.FAST)
+        else:
+            self._fade.set(1.0)
+            self._present()
+
+    def set_size(self, px):
+        px = max(12, int(px))
+        if px != self._px:
+            self._px = px
+            self._pix = None
+            self._pix_key = None
+            self.reposition()
+            self.update()
+
+    def set_html(self, html):
+        clean = (html or "").strip()
+        if clean:
+            clean = clean.replace("\r\n", "\n").replace("\n", "<br>")
+        if clean == self._html:
+            return
+        self._html = clean
+        if not self._enabled:
+            return   # an ongoing fade-out keeps painting the cached last cue
+        if not clean:
+            self.hide()   # the gap between two cues
+            return
+        if not self._can_show():
+            return
+        self.reposition()
+        self._fade.set(1.0)
+        self._present()
+        self.update()
+
+    # ------------------------------------------------------------ visibility / opacity
+    def _present(self):
+        """Show without ever touching the native window before it is really needed."""
+        if not self._can_show():
+            return
+        if not self.isVisible():
+            self._alpha_val = -1
+            self._apply_opacity(self._fade.value, force=True)
+            self.show()
+        else:
+            self._apply_opacity(self._fade.value)
+        self.keep_on_top()
+
+    def _apply_opacity(self, value, force=False):
+        alpha = int(round(clamp(value) * 255))
+        if alpha != self._alpha_val and (force or self.isVisible()):
+            self._alpha_val = alpha
+            self.setWindowOpacity(alpha / 255.0)
+
+    def _on_fade(self, val):
+        v = clamp(val)
+        self._apply_opacity(v)
+        if v <= 0.001 and not self._enabled and self.isVisible():
+            self.hide()
+            self._alpha_val = -1
+
+    # ------------------------------------------------------------ geometry
+    def _target_area(self):
+        host = self._host
+        if getattr(host, "_immersive", False):
+            return host.overlay_area()
+        holder = getattr(host, "holder", None)
+        if holder is not None and holder.width() > 0 and holder.height() > 0:
+            return QRect(holder.mapToGlobal(QPoint(0, 0)), holder.size())
+        return host.overlay_area()
+
+    def _pads(self):
+        top = max(self.PAD_TOP, int(round(self._px * 0.45)))
+        bottom = max(self.PAD_BOTTOM, int(round(self._px * 0.62)))
+        return top, bottom
+
+    def _lifted_text_bottom(self, area):
+        """Global y the text box must stay above while FloatingBar is fully revealed."""
+        host = self._host
+        bar = getattr(host, "float_bar", None)
+        floor = area.bottom() + 1
+        limits = []
+        card_h = 0
+        if bar is not None:
+            card = bar.resting_card_rect()
+            if card.isValid():
+                card_h = card.height()
+                limits.append(card.top() - self.BAR_CLEAR)
+                slider = getattr(host, "position_slider", None)
+                if slider is not None and slider.window() is bar:
+                    slider_top = bar.resting_origin().y() + slider.mapTo(bar, QPoint(0, 0)).y()
+                    limits.append(TimeBubble.pill_top_for(slider_top) - self.BUBBLE_CLEAR)
+        if not limits:   # the bar has not been placed yet: estimate from the control bar's size
+            bottom = getattr(host, "bottom", None)
+            card_h = max(64, bottom.sizeHint().height() if bottom is not None else 64)
+            limits.append(floor - 20 - card_h - self.BAR_CLEAR)
+        limits.append(floor - (card_h + self.BAR_CLEAR))
+        return min(limits)
+
+    def _text_bottom(self, area):
+        host = self._host
+        floor = area.bottom() + 1
+        if not getattr(host, "_immersive", False):
+            return floor - self.REST_WINDOWED
+        rest = floor - self.REST_IMMERSIVE
+        t = clamp(getattr(host, "_sub_lift_t", 0.0))
+        if t <= 0.0005:
+            return rest
+        lifted = min(rest, self._lifted_text_bottom(area))
+        return int(round(lerp(rest, lifted, t)))
+
+    def _build_pixmap(self, max_w):
+        dpr = max(1.0, self.devicePixelRatioF())
+        key = (self._html, self._px, int(max_w), round(dpr, 3))
+        if key == self._pix_key and self._pix is not None:
+            return self._pix
+
+        font = _subtitle_font(self._px)
+        opt = QTextOption()
+        opt.setAlignment(Qt.AlignHCenter | Qt.AlignVCenter)
+        opt.setWrapMode(QTextOption.WordWrap)
+
+        doc = QTextDocument()
+        doc.setDocumentMargin(0.0)
+        doc.setDefaultFont(font)
+        doc.setDefaultTextOption(opt)
+        doc.setDefaultStyleSheet("body, div, p, span { color: #FFFFFF; }")
+        doc.setHtml(f"<div align='center'>{self._html}</div>")
+        doc.setTextWidth(float(max_w))
+        ideal_w = min(float(max_w), max(40.0, math.ceil(doc.idealWidth()) + 8.0))
+        doc.setTextWidth(ideal_w)
+        sz = doc.size()
+
+        shadow_html = re.sub(r'color\s*=\s*["\']?[^"\'\s>]+["\']?', "", self._html, flags=re.IGNORECASE)
+        sdoc = QTextDocument()
+        sdoc.setDocumentMargin(0.0)
+        sdoc.setDefaultFont(font)
+        sdoc.setDefaultTextOption(opt)
+        sdoc.setDefaultStyleSheet("body, div, p, span, font { color: #000000; }")
+        sdoc.setHtml(f"<div align='center'>{shadow_html}</div>")
+        sdoc.setTextWidth(ideal_w)
+
+        pad_top, pad_bottom = self._pads()
+        w = int(math.ceil(ideal_w)) + 2 * self.PAD_X
+        h = int(math.ceil(sz.height())) + pad_top + pad_bottom
+
+        mask_img = QImage(int(math.ceil(w * dpr)), int(math.ceil(h * dpr)), QImage.Format_ARGB32_Premultiplied)
+        mask_img.setDevicePixelRatio(dpr)
+        mask_img.fill(Qt.transparent)
+        mp = QPainter(mask_img)
+        mp.setRenderHint(QPainter.Antialiasing)
+        mp.setRenderHint(QPainter.TextAntialiasing)
+        mp.translate(self.PAD_X, pad_top)
+        sdoc.drawContents(mp)
+        mp.end()
+
+        pix = QPixmap(int(math.ceil(w * dpr)), int(math.ceil(h * dpr)))
+        pix.setDevicePixelRatio(dpr)
+        pix.fill(Qt.transparent)
+
+        p = QPainter(pix)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setRenderHint(QPainter.TextAntialiasing)
+
+        # soft drop shadow
+        p.setOpacity(0.55)
+        for dy in (2.0, 3.2):
+            p.drawImage(QPointF(0.0, dy), mask_img)
+
+        # crisp dark perimeter outline (scales a little with the text)
+        o = max(1.4, min(2.4, self._px / 16.0))
+        d = o * 0.75
+        p.setOpacity(0.92)
+        for dx, dy in ((-o, 0.0), (o, 0.0), (0.0, -o), (0.0, o), (-d, -d), (d, -d), (-d, d), (d, d)):
+            p.drawImage(QPointF(dx, dy), mask_img)
+
+        p.setOpacity(1.0)
+        p.translate(self.PAD_X, pad_top)
+        doc.drawContents(p)
+        p.end()
+
+        self._pix = pix
+        self._pix_key = key
+        return pix
+
+    def reposition(self):
+        if not self._can_show():
+            if self.isVisible():
+                self.hide()
+            return
+        if not self._enabled or not self._html:
+            return
+
+        area = self._target_area()
+        if area.width() <= 40 or area.height() <= 40:
+            return
+
+        self._max_w = max(240, int(area.width() * 0.84))
+        pix = self._build_pixmap(self._max_w)
+        pw = int(round(pix.width() / pix.devicePixelRatioF()))
+        ph = int(round(pix.height() / pix.devicePixelRatioF()))
+        _pad_top, pad_bottom = self._pads()
+
+        x = area.left() + (area.width() - pw) // 2
+        y = self._text_bottom(area) + pad_bottom - ph
+        y = max(area.top() + 8, y)
+
+        if self.width() != pw or self.height() != ph:
+            self.setGeometry(x, y, pw, ph)
+            self.update()
+        elif self.x() != x or self.y() != y:
+            self.move(x, y)
+
+    def paintEvent(self, _):
+        pix = self._pix
+        if self._enabled and self._html:
+            pix = self._build_pixmap(self._max_w)
+        if pix is None:
+            return
+        p = QPainter(self)
+        p.drawPixmap(0, 0, pix)
+
+
+# ---------------------------------------------------------------- full screen control bar (Liquid Glass)
+class FloatingBar(QWidget):
+    """Frameless Liquid Glass window that holds the control bar above the video in full screen."""
+
+    progress = pyqtSignal(float)  # 0.0 (hidden) .. 1.0 (revealed), used to lift subtitles in sync
     PAD = 18  # transparent margin so the drop shadow has room
     RISE = 18  # pixels it travels while appearing
 
     def __init__(self, parent):
-        super().__init__(parent, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus)
+        super().__init__(
+            parent,
+            Qt.Tool | Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus | Qt.NoDropShadowWindowHint,
+        )
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.setAttribute(Qt.WA_MacAlwaysShowToolWindow)
+        self.setAttribute(Qt.WA_NoSystemBackground)
         box = QVBoxLayout(self)
         box.setContentsMargins(self.PAD, self.PAD, self.PAD, self.PAD)
         box.setSpacing(0)
         self._t = Glide(0.0, self)
         self._t.changed.connect(self._apply)
         self._base = QPoint()
+        self._placed = False
         self._shown = False
         self._alpha = -1
         self._at = QPoint(-99999, -99999)
+        self._audio_level = 0.0
+
+    def set_audio_level(self, level):
+        lvl = clamp(float(level))
+        if abs(lvl - self._audio_level) > 0.015:
+            self._audio_level = lvl
+            if self.isVisible():
+                self.update()
+
+    set_beat = set_audio_level
 
     def place(self, pos):
         self._base = QPoint(pos)
-        self._apply(self._t.value)
+        self._placed = True
+        if self.isVisible():
+            self._apply(self._t.value)
+        else:
+            self._at = QPoint(-99999, -99999)   # moved for real when it is next shown
+
+    def resting_origin(self):
+        """Global top-left of the window once fully revealed (no rise offset)."""
+        return QPoint(self._base)
+
+    def resting_card_rect(self):
+        """Global rectangle of the glass card once fully revealed (invalid until first placed)."""
+        if not self._placed or self.height() <= 2 * self.PAD + 4:
+            return QRect()
+        return QRect(self._base.x() + self.PAD, self._base.y() + self.PAD,
+                     self.width() - 2 * self.PAD, self.height() - 2 * self.PAD)
 
     def reveal(self):
         self._shown = True
+        parent = self.parentWidget()
+        if parent is not None and (not parent.isVisible() or parent.isMinimized()):
+            return
         if not self.isVisible():
             self._t.set(0.0)
-            self._apply(0.0)
+            self._alpha = -1
+            self._at = QPoint(-99999, -99999)
+            self._apply(0.0, force=True)
             self.show()
-        self._t.spring(1.0, 0.36, 0.84)   # rises into place with the faintest settle
+        self._t.spring(1.0, 0.36, 0.84)
 
     def conceal(self, instant=False):
         self._shown = False
         if instant or not self.isVisible():
             self._t.set(0.0)
+            self.progress.emit(0.0)
             self.hide()
+            self._alpha = -1
             return
         self._t.to(0.0, Motion.BASE, Ease.ACCELERATE)
 
     def is_revealed(self):
         return self._shown
 
+    def _card(self):
+        return QRectF(self.rect()).adjusted(self.PAD, self.PAD, -self.PAD, -self.PAD)
+
     def paintEvent(self, _):
-        # the bar itself is an ordinary child widget; only its soft shadow is painted here
+        card = self._card()
+        if card.width() <= 4.0 or card.height() <= 4.0:
+            return
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        card = QRectF(self.rect()).adjusted(self.PAD, self.PAD, -self.PAD, -self.PAD)
-        soft_shadow(p, card, rpx("rbottom"), 2.0, 12, 6)
+        radius = min(card.height() / 2.0, 24.0)
+        glass_shadow(p, card, radius, 1.6)
+        # cached Liquid Glass body (no rim: the rim below follows the music)
+        p.drawPixmap(card.topLeft(), glass_surface(
+            card.width(), card.height(), radius, self.devicePixelRatioF(), GLASS_ALPHA["bar"], rim=False))
+        # beat-synced specular inner rim, cheap enough to draw every frame
+        paint_glass_rim(p, QRectF(card.topLeft(), QSizeF(math.ceil(card.width()), math.ceil(card.height())))
+                        .adjusted(0.5, 0.5, -0.5, -0.5), radius, None, self._audio_level)
 
-    def _apply(self, t):
-        # native calls only when the value actually changed on screen (8-bit opacity, whole pixels)
-        alpha = int(round(clamp(t) * 255))
-        if alpha != self._alpha:
+    def _apply(self, t, force=False):
+        clamped = clamp(t)
+        visible = self.isVisible()
+        alpha = int(round(clamped * 255))
+        if alpha != self._alpha and (visible or force):
             self._alpha = alpha
             self.setWindowOpacity(alpha / 255.0)
         at = QPoint(self._base.x(), self._base.y() + int(round((1.0 - t) * self.RISE)))
-        if at != self._at:
+        if at != self._at and (visible or force):
             self._at = at
             self.move(at)
-        if t <= 0.001 and not self._shown and self.isVisible():
+        self.progress.emit(clamped)
+        if t <= 0.001 and not self._shown and visible:
             self.hide()
             self._alpha = -1
 
@@ -177,16 +712,30 @@ class FloatingBar(QWidget):
 # ---------------------------------------------------------------- time bubble over the seek bar
 class TimeBubble(QWidget):
     """The time under the mouse. The pill trails the pointer on a spring while a small caret
-    stays pinned to the exact spot, so it feels attached but never jittery."""
+    stays pinned to the exact spot, so it feels attached but never jittery.
+
+    In full screen / cinema mode it is drawn as a Liquid Glass pill."""
 
     PAD = 10
     HEIGHT = 26
     CARET = 5
+    ANCHOR_DY = 3   # SeekBar anchors the bubble this many px below its own top edge
+
+    @classmethod
+    def pill_top_for(cls, slider_top):
+        """Global y of the pill's top edge (shadow included) when shown over a seek bar whose top is
+        at global `slider_top`. Lets the subtitles keep clear of it without it being on screen."""
+        anchor = slider_top + cls.ANCHOR_DY
+        window_top = anchor - (cls.HEIGHT + cls.CARET + 2 * cls.PAD) + 2
+        return window_top + cls.PAD - 6
+
+    CAPTION_MAX = 260   # px: a long chapter title is elided
 
     def __init__(self):
         super().__init__(None, TIP_FLAGS)
         _ghost(self)
         self._text = ""
+        self._caption = ""   # the chapter under the pointer (shown before the time)
         self._want = False
         self._anchor = QPoint()
         self._area = QRect()
@@ -197,12 +746,19 @@ class TimeBubble(QWidget):
         self._cx.changed.connect(self._place)
         self._rise.changed.connect(self._place)
 
-    def present(self, text, anchor):
-        """Show `text` centred above the global point `anchor`."""
+    def present(self, text, anchor, caption=""):
+        """Show `text` centred above the global point `anchor`, with an optional `caption` (the
+        chapter's title) before it."""
         self._text = text
         font = ui_font(12, QFont.Bold)
         # sized for the digits of this format, so the pill does not breathe as the numbers change
         width = QFontMetrics(font).horizontalAdvance("0" * len(text)) + 24
+        caption = str(caption or "")
+        if caption:
+            fm = QFontMetrics(ui_font(12, QFont.DemiBold))
+            caption = fm.elidedText(caption, Qt.ElideRight, self.CAPTION_MAX)
+            width += fm.horizontalAdvance(caption) + 14
+        self._caption = caption
         size = QSize(int(width + 2 * self.PAD), self.HEIGHT + self.CARET + 2 * self.PAD)
         if self.size() != size:
             self.setFixedSize(size)
@@ -218,8 +774,8 @@ class TimeBubble(QWidget):
             self._cx.set(target)
             self._rise.set(0.0)
             self._alpha.set(0.0)
-            self.setWindowOpacity(0.0)
             self._place()
+            self.setWindowOpacity(0.0)
             self.show()
             self._rise.spring(1.0, 0.26, 0.78)
         else:
@@ -237,38 +793,78 @@ class TimeBubble(QWidget):
         y = self._anchor.y() - self.height() + 2 + int(round((1.0 - clamp(self._rise.value, 0.0, 1.2)) * 7))
         if self.x() != x or self.y() != y:
             self.move(x, y)
-        self.update()
+        if self.isVisible():
+            self.update()
 
     def _fade(self, value):
-        self.setWindowOpacity(clamp(value))
+        if self.isVisible():
+            self.setWindowOpacity(clamp(value))
         if value <= 0.001 and not self._want and self.isVisible():
             self.hide()
+
+    def _caret(self, rect, cx):
+        caret = QPainterPath()
+        caret.moveTo(cx - 5.0, rect.bottom() - 0.5)
+        caret.lineTo(cx, rect.bottom() + self.CARET)
+        caret.lineTo(cx + 5.0, rect.bottom() - 0.5)
+        caret.closeSubpath()
+        return caret
 
     def paintEvent(self, _):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         p.setRenderHint(QPainter.TextAntialiasing)
         rect = QRectF(self.PAD, self.PAD, self.width() - 2 * self.PAD, self.HEIGHT)
-        radius = min(self.HEIGHT / 2.0, rpx("rbtn") + 2)
-        soft_shadow(p, rect, radius, 1.0, 5, 3)
         # the caret stays under the real pointer, wherever the pill has drifted to
-        reach = radius + 4
-        cx = clamp(self._anchor.x() - self.x(), rect.left() + reach, rect.right() - reach)
-        caret = QPainterPath()
-        caret.moveTo(cx - 5.0, rect.bottom() - 0.5)
-        caret.lineTo(cx, rect.bottom() + self.CARET)
-        caret.lineTo(cx + 5.0, rect.bottom() - 0.5)
-        caret.closeSubpath()
-        body = QPainterPath()
-        body.addRoundedRect(rect, radius, radius)
-        body = body.united(caret)
-        p.setPen(QPen(col("border2"), 1))
-        p.setBrush(col("panel", 0.97))
-        p.drawPath(body)
-        p.setPen(Qt.NoPen)   # hide the seam where the caret meets the pill
-        p.setBrush(col("panel", 0.97))
-        p.drawRect(QRectF(cx - 4.2, rect.bottom() - 1.5, 8.4, 2.4))
-        p.setPen(col("text"))
+        if GlassMode.immersive:
+            radius = self.HEIGHT / 2.0
+            reach = radius + 4
+            cx = clamp(self._anchor.x() - self.x(), rect.left() + reach, rect.right() - reach)
+            soft_shadow(p, rect, radius, 1.1, 7, 2)   # sized to fit inside PAD (no clipped edges)
+            light = is_light()
+            base = QColor(*(GLASS_MILK if light else GLASS_SMOKE))
+            base.setAlpha(min(238, GLASS_ALPHA["bubble"] + 62) if light else GLASS_ALPHA["bubble"])
+            p.setPen(Qt.NoPen)
+            p.setBrush(base)
+            p.drawPath(self._caret(rect, cx))
+            p.drawPixmap(rect.topLeft(), glass_surface(
+                rect.width(), rect.height(), radius, self.devicePixelRatioF(), GLASS_ALPHA["bubble"]))
+            # hide the rim where the caret meets the pill
+            p.setCompositionMode(QPainter.CompositionMode_Source)
+            p.fillRect(QRectF(cx - 4.0, rect.bottom() - 1.8, 8.0, 2.6), base)
+            p.setCompositionMode(QPainter.CompositionMode_SourceOver)
+            text_color, _muted, _track = glass_text_colors()
+        else:
+            radius = min(self.HEIGHT / 2.0, rpx("rbtn") + 2)
+            reach = radius + 4
+            cx = clamp(self._anchor.x() - self.x(), rect.left() + reach, rect.right() - reach)
+            soft_shadow(p, rect, radius, 1.0, 5, 3)
+            body = QPainterPath()
+            body.addRoundedRect(rect, radius, radius)
+            body = body.united(self._caret(rect, cx))
+            p.setPen(QPen(col("border2"), 1))
+            p.setBrush(col("panel", 0.97))
+            p.drawPath(body)
+            p.setPen(Qt.NoPen)   # hide the seam where the caret meets the pill
+            p.setBrush(col("panel", 0.97))
+            p.drawRect(QRectF(cx - 4.2, rect.bottom() - 1.5, 8.4, 2.4))
+            text_color = col("text")
+        if self._caption:
+            time_font = ui_font(12, QFont.Bold)
+            time_w = QFontMetrics(time_font).horizontalAdvance("0" * len(self._text))
+            inner = rect.adjusted(12, 0, -12, 0)
+            muted = QColor(text_color)
+            muted.setAlphaF(0.72)
+            p.setPen(muted)
+            p.setFont(ui_font(12, QFont.DemiBold))
+            p.drawText(QRectF(inner.left(), inner.top(), inner.width() - time_w - 14, inner.height()),
+                       Qt.AlignVCenter | Qt.AlignLeft, self._caption)
+            p.setPen(text_color)
+            p.setFont(time_font)
+            p.drawText(QRectF(inner.right() - time_w, inner.top(), time_w, inner.height()),
+                       Qt.AlignVCenter | Qt.AlignRight, self._text)
+            return
+        p.setPen(text_color)
         p.setFont(ui_font(12, QFont.Bold))
         p.drawText(rect, Qt.AlignCenter, self._text)
 
@@ -397,6 +993,11 @@ FADE_OUT = 0.30
 VOLUME_LIFE = 1.35
 TOAST_LIFE = 1.8
 HUD_HEIGHT = 42.0
+FLASH_LIFE = 0.42     # s: the screenshot flash
+TITLE_LEFT = 24.0     # full screen title capsule
+TITLE_TOP = 18.0
+TITLE_H = 40.0
+TITLE_TEXT_X = 38.0   # text inset (after the accent jewel)
 
 
 class FxOverlay(QWidget):
@@ -421,6 +1022,7 @@ class FxOverlay(QWidget):
         self._pulse = None        # (start time, icon)
         self._ripples = {}        # side (-1 / +1) -> {"t0": time, "secs": total seconds}
         self._hud = None          # the one pill at the top: a toast or the volume bar
+        self._flash = None        # start time of a screenshot camera flash
         self.title = ""
         self.cover = Glide(0.0, self)    # 0..1 black over the picture (fade in from black)
         self.scrim = Glide(0.0, self)    # 0..1 dim over the whole window (behind sheets)
@@ -485,6 +1087,11 @@ class FxOverlay(QWidget):
             self._size_hud(self._hud, snap=True)
         self._wake()
 
+    def flash(self):
+        """A soft white camera flash over the picture (screenshots)."""
+        self._flash = _now()
+        self._wake()
+
     def toast(self, text, icon=None):
         now = _now()
         hud = self._hud
@@ -504,7 +1111,7 @@ class FxOverlay(QWidget):
 
     def clear(self):
         """Drop every effect at once (used when the window is hidden or minimised)."""
-        self._pulse = self._hud = None
+        self._pulse = self._hud = self._flash = None
         self._ripples.clear()
         self._ticker.stop()
         self._dirty = QRect()
@@ -515,7 +1122,7 @@ class FxOverlay(QWidget):
     # ------------------------------------------------------------ clock
     def _idle(self):
         return (
-            not self._pulse and not self._ripples and not self._hud
+            not self._pulse and not self._ripples and not self._hud and not self._flash
             and self.cover.value <= 0.001 and self.chrome.value <= 0.001
         )
 
@@ -534,6 +1141,8 @@ class FxOverlay(QWidget):
     def _frame(self, now, dt):
         if self._pulse and now - self._pulse[0] > PULSE_LIFE:
             self._pulse = None
+        if self._flash is not None and now - self._flash > FLASH_LIFE:
+            self._flash = None
         for side in list(self._ripples):
             if now - self._ripples[side]["t0"] > RIPPLE_LIFE:
                 del self._ripples[side]
@@ -576,7 +1185,10 @@ class FxOverlay(QWidget):
             hud["w"] = float(width)
 
     def _hud_rect(self, video, now):
-        """The pill's rectangle right now (sliding in from above with a touch of overshoot)."""
+        """The pill's rectangle right now (sliding in from above with a touch of overshoot).
+
+        While the full screen title capsule is on screen the pill settles just below it, so the
+        two never overlap however long the title is."""
         hud = self._hud
         age = now - hud["t0"]
         slide = spring_response(age, 0.30, 0.72)
@@ -584,8 +1196,21 @@ class FxOverlay(QWidget):
         leave = ease_in(1.0 - clamp(left / FADE_OUT))
         width = hud["w"]
         x = video.center().x() - width / 2.0
-        y = video.top() + 18 - (1.0 - slide) * 14 - leave * 6
+        top = float(video.top() + 18)
+        k = clamp(self.chrome.value) if self.title else 0.0
+        if k > 0.0:
+            top = max(top, k * (TITLE_TOP + TITLE_H + 12))
+        y = top - (1.0 - slide) * 14 - leave * 6
         return QRectF(x, y, width, HUD_HEIGHT), slide
+
+    def _title_rect(self):
+        """Geometry of the full screen title capsule (resting position) and its elided text."""
+        font = ui_font(15, QFont.DemiBold)
+        fm = QFontMetrics(font)
+        max_w = max(220, int(self.width() * 0.62))
+        text = fm.elidedText(self.title, Qt.ElideMiddle, int(max_w - TITLE_TEXT_X - 22))
+        width = min(max_w, TITLE_TEXT_X + fm.horizontalAdvance(text) + 22)
+        return QRectF(TITLE_LEFT, TITLE_TOP, width, TITLE_H), text, font
 
     def _pulse_geom(self, video, now):
         t0, icon = self._pulse
@@ -607,10 +1232,10 @@ class FxOverlay(QWidget):
         full = self.rect()
         video = self._video_fn()
         box = QRect()
-        if self.cover.value > 0.001:
+        if self.cover.value > 0.001 or self._flash is not None:
             box = box.united(video)
         if self.chrome.value > 0.001 and self.title:
-            box = box.united(QRect(0, 0, self.width(), 130))
+            box = box.united(QRect(0, 0, self.width(), 130))   # scrim + capsule + its shadow
         if self._pulse:
             center, radius, _scale, _alpha, _icon = self._pulse_geom(video, now)
             r = int(radius) + 4
@@ -643,19 +1268,47 @@ class FxOverlay(QWidget):
             self._paint_ripple(p, video, now, side, ripple)
         if self._hud:
             self._paint_hud(p, video, now)
+        if self._flash is not None:
+            # a fast rise, then a gentle fall, like a real flash
+            t = clamp((now - self._flash) / FLASH_LIFE)
+            k = (t / 0.12) if t < 0.12 else (1.0 - ease_out((t - 0.12) / 0.88))
+            if k > 0.0:
+                p.fillRect(video, QColor(255, 255, 255, int(150 * clamp(k))))
 
     def _paint_title(self, p):
+        """The full screen title: a soft cinematic scrim plus a Liquid Glass capsule that slides
+        down into place. The capsule surface is a cached pixmap; only opacity and offset change."""
         k = clamp(self.chrome.value)
-        height = 120
-        grad = QLinearGradient(0, 0, 0, height)
-        grad.setColorAt(0.0, QColor(0, 0, 0, int(165 * k)))
-        grad.setColorAt(1.0, QColor(0, 0, 0, 0))
-        p.fillRect(0, 0, self.width(), height, grad)
-        font = ui_font(17, QFont.DemiBold)
+        scrim = QLinearGradient(0, 0, 0, 110)
+        scrim.setColorAt(0.0, QColor(0, 0, 0, int(95 * k)))
+        scrim.setColorAt(1.0, QColor(0, 0, 0, 0))
+        p.fillRect(0, 0, self.width(), 110, scrim)
+
+        rect, text, font = self._title_rect()
+        rect.translate(0.0, -(1.0 - ease_out(k)) * 10.0)
+        radius = TITLE_H / 2.0
+        p.save()
+        p.setOpacity(k)
+        glass_shadow(p, rect, radius, 1.1)
+        p.drawPixmap(rect.topLeft(), glass_surface(
+            rect.width(), rect.height(), radius, self.devicePixelRatioF(), GLASS_ALPHA["title"]))
+        # a small accent "now playing" jewel
+        accent = col("accent")
+        dot = QPointF(rect.left() + 20.0, rect.center().y())
+        halo = QRadialGradient(dot, 9.0)
+        halo.setColorAt(0.0, QColor(accent.red(), accent.green(), accent.blue(), 150))
+        halo.setColorAt(1.0, QColor(accent.red(), accent.green(), accent.blue(), 0))
+        p.setPen(Qt.NoPen)
+        p.setBrush(halo)
+        p.drawEllipse(dot, 9.0, 9.0)
+        p.setBrush(accent)
+        p.drawEllipse(dot, 3.6, 3.6)
+        text_color, _muted, _track = glass_text_colors()
         p.setFont(font)
-        p.setPen(QColor(255, 255, 255, int(235 * k)))
-        text = QFontMetrics(font).elidedText(self.title, Qt.ElideMiddle, self.width() - 80)
-        p.drawText(QPointF(32, 40 - (1.0 - k) * 8), text)
+        p.setPen(text_color)
+        p.drawText(QRectF(rect.left() + TITLE_TEXT_X, rect.top(), rect.width() - TITLE_TEXT_X - 16, rect.height()),
+                   Qt.AlignVCenter | Qt.AlignLeft, text)
+        p.restore()
 
     def _paint_pulse(self, p, video, now):
         center, radius, scale, alpha, icon = self._pulse_geom(video, now)
@@ -711,33 +1364,46 @@ class FxOverlay(QWidget):
             return
         rect, slide = self._hud_rect(video, now)
         font = ui_font(13, QFont.DemiBold)
-        radius = min(HUD_HEIGHT / 2.0, rpx("rpanel") * 1.7)
+        glass = GlassMode.immersive
+        radius = HUD_HEIGHT / 2.0 if glass else min(HUD_HEIGHT / 2.0, rpx("rpanel") * 1.7)
         bump = 1.0 + 0.035 * (1.0 - spring_response(now - hud.get("bump", -9.0), 0.28, 0.55))
         scale = (0.94 + 0.06 * min(slide, 1.15)) * bump
         p.save()
         p.setOpacity(alpha)
+        if abs(scale - 1.0) > 0.002:
+            p.setRenderHint(QPainter.SmoothPixmapTransform)
         c = rect.center()
         p.translate(c)
         p.scale(scale, scale)
         p.translate(-c)
-        soft_shadow(p, rect, radius, 1.4, 6, 4)
-        p.setPen(QPen(col("border2"), 1))
-        p.setBrush(col("panel", 0.96))
-        p.drawRoundedRect(rect, radius, radius)
+        if glass:
+            # the width glides; snapping the cached surface to 4 px keeps the cache small
+            gw = max(HUD_HEIGHT, math.ceil(rect.width() / 4.0) * 4.0)
+            body = QRectF(c.x() - gw / 2.0, rect.top(), gw, HUD_HEIGHT)
+            glass_shadow(p, body, radius, 1.2)
+            p.drawPixmap(QPointF(round(body.left()), round(body.top())), glass_surface(
+                gw, HUD_HEIGHT, radius, self.devicePixelRatioF(), GLASS_ALPHA["hud"]))
+            text_color, muted_color, track_color = glass_text_colors()
+        else:
+            soft_shadow(p, rect, radius, 1.4, 6, 4)
+            p.setPen(QPen(col("border2"), 1))
+            p.setBrush(col("panel", 0.96))
+            p.drawRoundedRect(rect, radius, radius)
+            text_color, muted_color, track_color = col("text"), col("muted"), col("line")
         p.setFont(font)
         if hud["kind"] == "volume":
             muted = bool(hud["muted"])
             level = clamp(hud.get("shown", 0.0 if muted else hud["value"]))
             icon = QRectF(rect.left() + 16, rect.top() + 10, 22, 22)
-            paint_icon(p, "volume", icon, col("text"), level=hud["value"], muted=1.0 if muted else 0.0)
+            paint_icon(p, "volume", icon, text_color, level=hud["value"], muted=1.0 if muted else 0.0)
             track = QRectF(icon.right() + 12, rect.center().y() - 2, 120, 4)
             p.setPen(Qt.NoPen)
-            p.setBrush(col("line"))
+            p.setBrush(track_color)
             p.drawRoundedRect(track, 2, 2)
             if level > 0:
                 p.setBrush(col("accent"))
                 p.drawRoundedRect(QRectF(track.left(), track.top(), track.width() * level, 4), 2, 2)
-            p.setPen(col("muted") if muted else col("text"))
+            p.setPen(muted_color if muted else text_color)
             label = "Muted" if muted else "%d%%" % round(hud["value"] * 100)
             p.drawText(
                 QRectF(track.right() + 10, rect.top(), rect.right() - track.right() - 14, HUD_HEIGHT),
@@ -748,6 +1414,6 @@ class FxOverlay(QWidget):
             if hud.get("icon"):
                 paint_icon(p, hud["icon"], QRectF(left, rect.top() + 10, 22, 22), col("accent"))
                 left += 32
-            p.setPen(col("text"))
+            p.setPen(text_color)
             p.drawText(QRectF(left, rect.top(), rect.right() - left - 20, HUD_HEIGHT), Qt.AlignVCenter | Qt.AlignLeft, hud["text"])
         p.restore()

@@ -32,6 +32,7 @@ from PyQt5.QtGui import (
     QFontMetrics,
     QLinearGradient,
     QPainter,
+    QPainterPath,
     QPen,
     QPixmap,
     QRadialGradient,
@@ -40,6 +41,7 @@ from PyQt5.QtGui import (
 from PyQt5.QtWidgets import QWidget
 
 from .motion import Glide, Motion, Spring, Ticker, clamp
+from .streams import display_title
 
 try:
     from .theme import C as THEME_C
@@ -445,7 +447,9 @@ class AudioVisualizerWidget(QWidget):
         self.rings = []       # [radius offset in px, alpha 0..255]
         self.accent_color = QColor("#FFB300")
         self.stage_color = QColor("#050608")
-        self.vis_style = "classic"
+        self.vis_style = "classic"      # the theme's flavour of the drawing (zen, hud, racing ...)
+        self.layout_mode = "radial"     # what is drawn: radial circle / spectrum bars / aurora wave
+        self._wave_phase = 0.0
         self._track_title = "No Audio Playing"
         self._track_subtitle = (
             "LUMA AUDIO ENGINE" if self.analyzer.has_decoder
@@ -509,6 +513,24 @@ class AudioVisualizerWidget(QWidget):
         self._track_subtitle = str(value or "")
 
     # ------------------------------------------------------------------ public API
+    LAYOUT_MODES = ("radial", "bars", "wave")
+
+    def set_layout_mode(self, mode):
+        """radial (the beat circle), bars (mirrored spectrum with peak dots) or wave (aurora)."""
+        mode = mode if mode in self.LAYOUT_MODES else "radial"
+        if mode == self.layout_mode:
+            return
+        self.layout_mode = mode
+        self._geo_key = None
+        self._text_key = None
+        self.update()
+        if self._is_playing or self._bars_alive():
+            self._wake()
+
+    def _compact(self):
+        """The mini player's audio bar: no room for the title block."""
+        return self.height() < 170
+
     def _sync_theme_props(self):
         if isinstance(THEME_C, dict) and THEME_C:
             self.vis_style = str(THEME_C.get("vis_style", "classic"))
@@ -528,7 +550,10 @@ class AudioVisualizerWidget(QWidget):
         self.update()
 
     def set_track(self, file_path, title=None):
-        self.track_title = title or os.path.splitext(os.path.basename(file_path))[0]
+        if not title:
+            # a stream URL gets its registered title (never "watch?v=..." / "videoplayback?...")
+            title = display_title(file_path) if _is_url(file_path) else os.path.splitext(os.path.basename(file_path))[0]
+        self.track_title = title
         self.bars.fill(0.0)
         self.peaks.fill(0.0)
         self.rings.clear()
@@ -653,6 +678,9 @@ class AudioVisualizerWidget(QWidget):
 
         moved = bool(self.rings) or abs(self._bass_smooth - old_bass) > 0.0015 \
             or float(np.abs(self.bars - old_bars).max()) > 0.0015
+        if self.layout_mode == "wave" and self._is_playing:
+            self._wave_phase += dt * (0.9 + 2.4 * self._bass_smooth)
+            moved = True
         self._frame_no += 1
         if moved or idle:
             if not (self._lite and (self._frame_no & 1)):
@@ -663,6 +691,9 @@ class AudioVisualizerWidget(QWidget):
 
     def _dirty(self):
         """The square the circle can reach (glow, rings and HUD included)."""
+        if self.layout_mode != "radial":
+            label_y, _w = self._text_layout()
+            return QRect(0, 0, self.width(), int(label_y) - 2).intersected(self.rect())
         g = self._geometry()
         reach = g["glow_r"]
         if self.rings:
@@ -689,7 +720,7 @@ class AudioVisualizerWidget(QWidget):
     # ------------------------------------------------------------------ cached geometry and pixmaps
     def _geometry(self):
         w, h = self.width(), self.height()
-        key = (w, h, self.vis_style, round(self.devicePixelRatioF(), 3), self.accent_color.rgba())
+        key = (w, h, self.vis_style, round(self.devicePixelRatioF(), 3), self.accent_color.rgba(), self.layout_mode)
         if key == self._geo_key and self._geo is not None:
             return self._geo
 
@@ -757,11 +788,145 @@ class AudioVisualizerWidget(QWidget):
         return self._geo
 
     def _text_layout(self):
-        """Where the title block sits."""
+        """Where the title block sits (below the drawing; off screen in the compact mini bar)."""
         g = self._geometry()
         w, h = self.width(), self.height()
+        if self._compact():
+            return float(h), w
         label_y = min(h - 75, g["cy"] + g["base0"] + g["max_len"] + 26)
         return label_y, w
+
+    # ------------------------------------------------------------------ flat layouts
+    def _band(self):
+        """The rectangle the bars / the wave live in, above the title block."""
+        w, h = self.width(), self.height()
+        label_y, _w = self._text_layout()
+        top = 14.0 if self._compact() else max(24.0, h * 0.12)
+        bottom = label_y - (10.0 if self._compact() else 22.0)
+        side = w * (0.04 if self._compact() else 0.08)
+        return QRectF(side, top, max(10.0, w - 2 * side), max(10.0, bottom - top))
+
+    def _paint_bars(self, p, g, reveal):
+        """Classic spectrum: bass in the middle, highs toward both edges, a soft reflection under
+        the baseline and peak-hold dots above."""
+        band = self._band()
+        half = self.half_bars
+        values = self.bars[:half].tolist()
+        peaks = self.peaks[:half].tolist()
+        order = values[::-1] + values
+        peak_order = peaks[::-1] + peaks
+        n = len(order)
+        step = band.width() / float(n)
+        bar_w = max(1.5, step * 0.62)
+        base = band.top() + band.height() * 0.74      # baseline: most of the room is above it
+        max_h = band.height() * 0.70
+        reflect = band.height() * 0.22
+        accent = g["accent"]
+        top_col = accent.lighter(130)
+        grad = QLinearGradient(0.0, base - max_h, 0.0, base)
+        grad.setColorAt(0.0, top_col)
+        grad.setColorAt(1.0, accent)
+        mirror = QLinearGradient(0.0, base, 0.0, base + reflect)
+        dim = QColor(accent)
+        dim.setAlpha(80)
+        clear = QColor(accent)
+        clear.setAlpha(0)
+        mirror.setColorAt(0.0, dim)
+        mirror.setColorAt(1.0, clear)
+        radius = min(bar_w / 2.0, 2.5) if not g["sharp"] else 0.0
+        p.setPen(Qt.NoPen)
+        x = band.left() + (step - bar_w) / 2.0
+        grow = reveal
+        bar_brush = QBrush(grad)
+        mirror_brush = QBrush(mirror)
+        for i in range(n):
+            height = 2.0 + order[i] * max_h * grow
+            p.setBrush(bar_brush)
+            p.drawRoundedRect(QRectF(x, base - height, bar_w, height), radius, radius)
+            p.setBrush(mirror_brush)
+            p.drawRect(QRectF(x, base + 1.5, bar_w, min(reflect, height * 0.45)))
+            x += step
+        # peak-hold dots
+        p.setBrush(top_col)
+        x = band.left() + step / 2.0
+        dot = max(1.2, min(2.2, bar_w * 0.32))
+        for i in range(n):
+            peak = peak_order[i]
+            if peak > 0.04:
+                p.drawEllipse(QPointF(x, base - 6.0 - peak * max_h * grow), dot, dot)
+            x += step
+        # the baseline
+        line = QColor(accent)
+        line.setAlpha(int(70 + 90 * self._bass_smooth))
+        p.setPen(QPen(line, 1.0))
+        p.drawLine(QPointF(band.left(), base + 0.5), QPointF(band.right(), base + 0.5))
+
+    def _paint_wave(self, p, g, reveal):
+        """Layered aurora ribbons: low, mid and high bands each drive one theme-tinted sine wave."""
+        band = self._band()
+        half = self.half_bars
+        bars = self.bars[:half]
+        thirds = max(1, half // 3)
+        levels = (float(bars[:thirds].mean()), float(bars[thirds:2 * thirds].mean()), float(bars[2 * thirds:].mean()))
+        bass = self._bass_smooth
+        cy = band.center().y()
+        accent = g["accent"]
+        hue = accent.hslHueF()
+        hue = 0.0 if hue < 0 else hue
+        # three tints from the accent's own family (a small hue drift plus lighter / deeper shades),
+        # so every theme gets a cohesive aurora instead of off-palette greens or reds
+        sat = min(1.0, accent.hslSaturationF() + 0.05)
+        light = accent.lightnessF()
+        tints = [
+            QColor(accent),
+            QColor.fromHslF((hue + 0.035) % 1.0, sat * 0.85, min(0.80, light + 0.16)),
+            QColor.fromHslF((hue - 0.04) % 1.0, sat, max(0.30, light - 0.14)),
+        ]
+        points = 96
+        width = band.width()
+        phase = self._wave_phase
+        layers = (
+            (levels[0], 1.25, 1.00, 0.95),    # (level, cycles across the band, speed, height share)
+            (levels[1], 2.10, -1.35, 0.72),
+            (levels[2], 3.40, 1.80, 0.52),
+        )
+        for index, (level, cycles, speed, share) in enumerate(layers):
+            amp = band.height() * 0.5 * share * clamp(0.16 + level * 1.1 + bass * 0.35) * reveal
+            top, bottom = [], []
+            for k in range(points + 1):
+                u = k / float(points)
+                envelope = math.sin(math.pi * u) ** 0.85          # tapers to nothing at both ends
+                y = math.sin(2.0 * math.pi * cycles * u + phase * speed + index * 1.7)
+                y += 0.35 * math.sin(2.0 * math.pi * cycles * 2.3 * u - phase * speed * 1.4)
+                offset = amp * envelope * y / 1.35
+                x = band.left() + u * width
+                top.append(QPointF(x, cy - offset))
+                bottom.append(QPointF(x, cy + offset * 0.35))
+            ribbon = QPainterPath(top[0])
+            for pt in top[1:]:
+                ribbon.lineTo(pt)
+            for pt in reversed(bottom):
+                ribbon.lineTo(pt)
+            ribbon.closeSubpath()
+            tint = tints[index]
+            fill = QLinearGradient(0.0, cy - amp, 0.0, cy + amp * 0.4)
+            c0 = QColor(tint)
+            c0.setAlpha(int(120 - 25 * index))
+            c1 = QColor(tint)
+            c1.setAlpha(8)
+            fill.setColorAt(0.0, c0)
+            fill.setColorAt(1.0, c1)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QBrush(fill))
+            p.drawPath(ribbon)
+            crest = QPainterPath(top[0])
+            for pt in top[1:]:
+                crest.lineTo(pt)
+            edge = QColor(tint).lighter(125)
+            edge.setAlpha(int(220 - 40 * index))
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(edge, 2.0 - 0.4 * index))
+            p.drawPath(crest)
 
     def _text_rect(self):
         label_y, w = self._text_layout()
@@ -813,6 +978,16 @@ class AudioVisualizerWidget(QWidget):
 
         beat_expand = bass * g["expand"]
         base_radius = g["base0"] + beat_expand
+
+        if self.layout_mode != "radial":
+            if self.layout_mode == "bars":
+                self._paint_bars(p, g, reveal)
+            else:
+                self._paint_wave(p, g, reveal)
+            self._paint_title_block(p, reveal)
+            p.end()
+            self._account_paint(started)
+            return
 
         # 1. beat-reactive radial glow (cached pixmap, intensity follows the bass)
         base_alpha = 48 if style == "ambient" else (25 if style == "zen" else 35)
@@ -902,6 +1077,13 @@ class AudioVisualizerWidget(QWidget):
                     p.drawEllipse(QPointF(cx + math.cos(angles[i]) * dist, cy + math.sin(angles[i]) * dist), 1.6, 1.6)
 
         # 6. track title and subtitle (cached pixmaps, cross-faded when the track changes)
+        self._paint_title_block(p, reveal)
+        p.end()
+        self._account_paint(started)
+
+    def _paint_title_block(self, p, reveal):
+        if self._compact():
+            return
         label_y, w = self._text_layout()
         mix = clamp(self.title_mix.value)
         rise = (1.0 - reveal) * 8.0
@@ -913,8 +1095,9 @@ class AudioVisualizerWidget(QWidget):
         else:
             p.setOpacity(reveal)
         p.drawPixmap(QPointF(24, label_y + rise), text)
-        p.end()
+        p.setOpacity(1.0)
 
+    def _account_paint(self, started):
         # drawing budget
         spent = (time.perf_counter() - started) * 1000.0
         self._paint_ms = spent if self._paint_ms == 0.0 else self._paint_ms * 0.9 + spent * 0.1

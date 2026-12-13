@@ -1,4 +1,7 @@
-"""Subtitle handling for the main window: loading, timing, size and the on/off switch."""
+"""Subtitle handling for the main window: loading, timing, size and the on/off switch.
+
+Cues are drawn by FloatingSubtitleOverlay (overlay.py), a click-through top-level window laid over
+the picture. It never sits in a layout, so subtitles can never squeeze or shift the video."""
 
 import os
 
@@ -34,14 +37,19 @@ class SubtitleMixin:
         if not cues:
             self.toast("No subtitles found in that file")
             return
-        self.track = SubtitleTrack(os.path.basename(path), cues)
-        self.sub_name = os.path.basename(path)
+        self.load_cues(os.path.basename(path), cues, quiet=quiet)
+
+    def load_cues(self, name, cues, quiet=False):
+        """Show already parsed cues [(start_ms, end_ms, html), ...] - a file, or YouTube captions."""
+        self.track = SubtitleTrack(name, cues)
+        self.sub_name = name
         self.sub_delay = 0
         self.subs_enabled = True
         self._shown_cue = UNSET
+        # hand the overlay the current cue first, so switching it on fades that cue in
+        self.update_subtitle(self.media_player.position())
         self.sub_strip.show_strip(True, animate=not quiet)
         self.subtitle_button.set_active(True)
-        self.update_subtitle(self.media_player.position())
         if not quiet:
             self.toast("Subtitles: %s" % self.sub_name, "cc")
 
@@ -50,8 +58,8 @@ class SubtitleMixin:
         self.sub_name = ""
         self.sub_delay = 0
         self._shown_cue = UNSET
-        self.sub_strip.set_html("")
-        self.sub_strip.show_strip(False, animate=self.isVisible())
+        self.sub_strip.show_strip(False, animate=self.isVisible())   # fade the last cue out ...
+        self.sub_strip.set_html("")                                  # ... from its cached picture
         self.subtitle_button.set_active(False)
 
     def toggle_subtitles(self):
@@ -59,12 +67,15 @@ class SubtitleMixin:
             self.load_subtitle_dialog()
             return
         self.subs_enabled = not self.subs_enabled
-        self.sub_strip.show_strip(self.subs_enabled)
         self.subtitle_button.set_active(self.subs_enabled)
         self._shown_cue = UNSET
+        # The overlay is a separate click-through window, so neither branch touches the layout:
+        # the video keeps its exact size and aspect ratio whichever way C is pressed.
         if self.subs_enabled:
             self.update_subtitle(self.media_player.position())
+            self.sub_strip.show_strip(True)
         else:
+            self.sub_strip.show_strip(False)
             self.sub_strip.set_html("")
         self.toast("Subtitles %s" % ("on" if self.subs_enabled else "off"), "cc")
 
@@ -102,5 +113,5 @@ class SubtitleMixin:
         if self.isFullScreen():
             px = int(px * 1.3)  # a bigger screen wants bigger text
         self.sub_strip.set_size(px)
-        if self.immersive and self.float_bar.is_revealed():
-            self.place_float_bar()
+        if hasattr(self, "_update_sub_clearance"):
+            self._update_sub_clearance()

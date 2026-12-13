@@ -547,7 +547,8 @@ class ValueSlider(QWidget):
     MARGIN = 9.0
     BASE_THICK, HOT_THICK = 4.0, 7.0
     HANDLE_R = 7.0
-    OPAQUE = False   # True: paints its own backdrop (the panel colour), so repaints skip the parents
+    OPAQUE = False       # True: paints its own backdrop (the panel colour), so repaints skip the parents
+    COMET_TIP = False    # True: paints a glowing radial comet head at the leading tip of the progress bar
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -581,6 +582,14 @@ class ValueSlider(QWidget):
 
     def isSliderDown(self):
         return self._down
+
+    def set_opaque(self, opaque):
+        opaque = bool(opaque)
+        if self.OPAQUE == opaque:
+            return
+        self.OPAQUE = opaque
+        self.setAttribute(Qt.WA_OpaquePaintEvent, opaque)
+        self.update()
 
     def setRange(self, lo, hi):
         self._min, self._max = int(lo), max(int(lo), int(hi))
@@ -720,6 +729,19 @@ class ValueSlider(QWidget):
             p.setBrush(col("accent"))
             p.drawRoundedRect(fill, thick / 2.0, thick / 2.0)
 
+            if self.COMET_TIP and fill.width() > 1.5:
+                tip_pt = QPointF(clamp(fill_x, left, right), cy)
+                halo_r = thick * (2.3 + 0.5 * hover)
+                halo = QRadialGradient(tip_pt, halo_r)
+                halo.setColorAt(0.0, col("accent", 0.55 + 0.25 * hover))
+                halo.setColorAt(1.0, col("accent", 0.0))
+                p.setBrush(halo)
+                p.drawEllipse(tip_pt, halo_r, halo_r)
+
+                core_r = thick * 0.44
+                p.setBrush(QColor(255, 255, 255, int(200 + 45 * hover)))
+                p.drawEllipse(tip_pt, core_r, core_r)
+
         self._paint_extras(p, thick, cy)
 
         radius = self.HANDLE_R * max(0.0, self.handle.value) * (1.0 + 0.22 * held)
@@ -747,6 +769,7 @@ class SeekBar(ValueSlider):
     a two hour film moves about once every seven seconds, not sixty times a second."""
 
     OPAQUE = True               # it repaints up to 60 times a second: do not drag the parents along
+    COMET_TIP = True            # glowing radial comet tip at the leading edge of the timeline
     TICK = 600                  # ms: a report this close to the estimate is ordinary playback
     EXTRAPOLATE_LIMIT = 0.40    # s: never run ahead of the last report for longer than this
     GAIN = 0.2                  # how hard each report pulls the estimate (0 ignores it, 1 trusts it blindly)
@@ -757,6 +780,8 @@ class SeekBar(ValueSlider):
         super().__init__(parent)
         self._fmt = formatter
         self._loop = (None, None)
+        self._chapters = []          # [(start_ms, end_ms, title), ...]
+        self._pins = []              # scene bookmarks: [(ms, label), ...]
         self._hold_until = 0.0
         self.bubble = TimeBubble()
         self.sliderReleased.connect(self._released)
@@ -782,10 +807,53 @@ class SeekBar(ValueSlider):
         self._hold()
         self._glide_to(self._value)
 
+    def set_chapters(self, chapters):
+        """Chapter boundaries (YouTube chapters or a file's own): small notches in the groove,
+        and the chapter's title in the time bubble while the mouse is over the bar."""
+        chapters = [tuple(c) for c in (chapters or []) if len(c) >= 3]
+        if chapters != self._chapters:
+            self._chapters = chapters
+            self.update()
+
+    def chapters(self):
+        return list(self._chapters)
+
+    def set_bookmarks(self, pins):
+        """Scene bookmarks: accent pins on the bar, their name in the time bubble on hover."""
+        pins = sorted((int(ms), str(label)) for ms, label in (pins or []))
+        if pins != self._pins:
+            self._pins = pins
+            self.update()
+
+    def bookmarks(self):
+        return list(self._pins)
+
+    def bookmark_near(self, x, reach=7.0):
+        """The bookmark drawn within `reach` pixels of x, or None."""
+        if not self._pins or self._max <= self._min:
+            return None
+        best, best_d = None, reach
+        for ms, label in self._pins:
+            d = abs(self._x_for(ms) - x)
+            if d <= best_d:
+                best, best_d = (ms, label), d
+        return best
+
+    def chapter_at(self, ms):
+        title = ""
+        for start, _end, name in self._chapters:
+            if start <= ms:
+                title = name
+            else:
+                break
+        return title
+
     def reset(self):
         """A new video is loading: empty timeline, no markers, no leftover hold."""
         self._hold_until = 0.0
         self._loop = (None, None)
+        self._chapters = []
+        self._pins = []
         self._min, self._max, self._value = 0, 0, 0
         self._offset.set(0.0)
         self._anchor(0)
@@ -897,8 +965,14 @@ class SeekBar(ValueSlider):
     def _hovered(self, event):
         if self._max <= self._min:
             return
+        pin = self.bookmark_near(event.x())
+        if pin is not None:
+            # over a bookmark: the bubble shows its exact time and its name
+            self.bubble.present(self._fmt(pin[0]), self.mapToGlobal(QPoint(int(round(self._x_for(pin[0]))), 3)),
+                                "◆  " + pin[1])
+            return
         value = self._x_to_value(event.x())
-        self.bubble.present(self._fmt(value), self.mapToGlobal(QPoint(event.x(), 3)))
+        self.bubble.present(self._fmt(value), self.mapToGlobal(QPoint(event.x(), 3)), self.chapter_at(value))
 
     def _left_hook(self):
         self._dismiss_bubble()
@@ -914,6 +988,17 @@ class SeekBar(ValueSlider):
         super().hideEvent(event)
 
     def _paint_extras(self, p, thick, cy):
+        if self._chapters and self._max > self._min:
+            # chapter boundaries: a thin gap in the groove (the backdrop colour when the bar paints
+            # its own panel, a dark divider over the full screen glass)
+            p.setPen(Qt.NoPen)
+            p.setBrush(col("panel") if self.OPAQUE else QColor(0, 0, 0, 170))
+            for start, _end, _title in self._chapters:
+                if self._min < start < self._max:
+                    x = self._x_for(start)
+                    p.drawRect(QRectF(x - 1.0, cy - thick / 2.0 - 1.0, 2.0, thick + 2.0))
+        if self._pins and self._max > self._min:
+            self._paint_pins(p, thick, cy)
         a, b = self._loop
         if a is None or self._max <= self._min:
             return
@@ -927,6 +1012,28 @@ class SeekBar(ValueSlider):
         p.drawRoundedRect(QRectF(xa - 1.5, cy - thick / 2.0 - 5, 3, thick + 10), 1.5, 1.5)
         if b is not None:
             p.drawRoundedRect(QRectF(self._x_for(b) - 1.5, cy - thick / 2.0 - 5, 3, thick + 10), 1.5, 1.5)
+
+
+    def _paint_pins(self, p, thick, cy):
+        """Bookmark pins: a small accent drop standing on the groove, with a dark rim so it
+        reads over the fill, the glass and a bright picture alike."""
+        top = cy - thick / 2.0
+        r = 3.3
+        p.setRenderHint(QPainter.Antialiasing)
+        for ms, _label in self._pins:
+            if not (self._min <= ms <= self._max):
+                continue
+            x = self._x_for(ms)
+            head = QPointF(x, top - r - 2.2)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(0, 0, 0, 120))
+            p.drawEllipse(head, r + 1.2, r + 1.2)
+            p.drawRect(QRectF(x - 1.5, head.y(), 3.0, cy + thick / 2.0 - head.y() + 1.0))
+            p.setBrush(col("accent"))
+            p.drawRect(QRectF(x - 0.75, head.y(), 1.5, cy + thick / 2.0 - head.y()))
+            p.drawEllipse(head, r, r)
+            p.setBrush(QColor(255, 255, 255, 200))
+            p.drawEllipse(QPointF(head.x() - 0.9, head.y() - 0.9), 1.0, 1.0)
 
 
 class VolumeSlider(ValueSlider):

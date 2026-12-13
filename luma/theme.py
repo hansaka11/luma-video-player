@@ -23,7 +23,12 @@ JP_SERIF = (
     '"Yu Mincho", "Hiragino Mincho ProN", "Noto Serif JP", "Noto Serif CJK JP", "MS Mincho", '
     "Georgia, serif"
 )
-SUBTITLE_FONT = '"Segoe UI", "Inter", "Helvetica Neue", "Noto Sans", "Nirmala UI", "Yu Gothic UI", sans-serif'
+# Latin first, then the Sinhala / Indic faces Windows ships (Nirmala UI, Iskoola Pota) so complex
+# scripts fall back to a font that really has their vowel signs and stacked diacritics.
+SUBTITLE_FONT = (
+    '"Segoe UI", "Nirmala UI", "Iskoola Pota", "Noto Sans Sinhala", "Inter", "Helvetica Neue", '
+    '"Noto Sans", "Yu Gothic UI", sans-serif'
+)
 
 # ---------------------------------------------------------------- themes
 THEMES = {
@@ -94,6 +99,12 @@ THEMES = {
         "seal": False, "glyph": "❯❯", "vis_style": "racing",
     },
 }
+# "border" is the general outline colour other modules (the YouTube dialog's filter pills) ask
+# for; it is the same as border2. The style sheet replaces @border2 before @border (longest name
+# first), so the alias cannot clash with the template.
+for _palette in THEMES.values():
+    _palette.setdefault("border", _palette["border2"])
+
 C = dict(THEMES["Normal"])  # the active palette; widgets read from here at paint time
 
 
@@ -120,6 +131,26 @@ def with_alpha(color, alpha):
     c = QColor(color)
     c.setAlphaF(clamp(alpha))
     return c
+
+
+def is_light():
+    """True for paper-like palettes (the Japanese theme): glass turns frosted milk instead of smoke."""
+    return QColor(C["panel"]).lightnessF() > 0.55
+
+
+# ---------------------------------------------------------------- Liquid Glass tuning
+# Base tint of the smoked obsidian glass, and how opaque each floating surface is over the video.
+# Lower = more of the picture glows through; these sit in the 140..165 band so text stays crisp.
+GLASS_SMOKE = (14, 17, 24)
+GLASS_MILK = (248, 246, 240)
+GLASS_ALPHA = {
+    "bar": 146,      # FloatingBar capsule
+    "hud": 152,      # volume / toast pills
+    "bubble": 158,   # TimeBubble over the seek bar
+    "title": 140,    # full screen title capsule
+    "popup": 165,    # playlist / speed / shortcuts when opened in full screen
+    "panel": 198,    # the same popups in the normal window (over the interface, not the video)
+}
 
 
 def rpx(key):
@@ -176,7 +207,9 @@ QFrame#bottom {
     background: @panel; border: 1px solid @line; border-top: @bottomedge; border-radius: @rbottom;
 }
 QFrame#dropdown { background: @panel; border: 1px solid @border2; border-radius: @rpanel; }
-QFrame#videoframe { background: @stage; border: 1px solid @line; border-radius: @rvideo; }
+/* StageFrame paints its own antialiased background and rim; the transparent border only keeps
+   its 1 px frame width, so the picture sits exactly where it always has. */
+QFrame#videoframe { background: transparent; border: 1px solid transparent; border-radius: @rvideo; }
 
 QPushButton {
     background: @raised; color: @text; border: 1px solid @line;

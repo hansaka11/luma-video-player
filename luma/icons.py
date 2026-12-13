@@ -223,6 +223,25 @@ def paint_icon(p, name, rect, color, level=1.0, muted=0.0, morph=0.0):
     elif name == "plus":
         line((12, 5.5), (12, 18.5))
         line((5.5, 12), (18.5, 12))
+    elif name == "pip":   # a small picture tucked into the corner of a big one
+        p.setPen(QPen(color, 1.8, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(QRectF(3, 5, 18, 14), 3, 3)
+        p.setPen(Qt.NoPen)
+        p.setBrush(color)
+        p.drawRoundedRect(QRectF(11.5, 11.5, 7, 5), 1.5, 1.5)
+    elif name == "expand":   # back to the big window: an arrow out of the corner
+        p.setPen(QPen(color, 1.8, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(QRectF(3, 5, 18, 14), 3, 3)
+        line((8, 15), (15, 9))
+        line((10.5, 9), (15, 9), (15, 13.5))
+    elif name == "camera":
+        p.setPen(QPen(color, 1.8, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(QRectF(3, 7, 18, 12), 3, 3)
+        p.drawEllipse(QPointF(12, 13), 3.4, 3.4)
+        line((8.5, 7), (10, 4.5), (14, 4.5), (15.5, 7))
     elif name == "film":
         p.setPen(QPen(color, 1.8, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         p.setBrush(Qt.NoBrush)

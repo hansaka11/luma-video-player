@@ -2,6 +2,7 @@
 
 import json
 import re
+import ssl
 import urllib.error
 import urllib.request
 
@@ -23,13 +24,22 @@ from .util import DaemonWorker
 from .widgets import PillButton
 
 # ඔබේ GitHub repository එක (උදා: "hansaka/luma-video-player") මෙතැනට යොදන්න:
-GITHUB_REPO = "hansaka11E/luma-video-player"
+GITHUB_REPO = "hansaka11/luma-video-player"
 
 # විකල්ප: ඔබේම server එකක version.json ගොනුවක් භාවිතා කරන්නේ නම් එහි URL එක මෙතැනට දෙන්න
 # (GitHub Releases භාවිතා කරන්නේ නම් මෙය "" ලෙසම තබන්න)
 CUSTOM_UPDATE_JSON_URL = ""
 
 MAX_REPLY_BYTES = 2_000_000
+
+
+def _ssl_context():
+    """Creates an SSL context that works reliably inside frozen PyInstaller builds on Windows."""
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        return ssl.create_default_context()
 
 
 def parse_version(ver_str):
@@ -74,7 +84,7 @@ class UpdateCheckWorker(DaemonWorker):
             if CUSTOM_UPDATE_JSON_URL:
                 info = self._fetch_custom_json(CUSTOM_UPDATE_JSON_URL)
             else:
-                if not GITHUB_REPO or "hansaka11E" in GITHUB_REPO:
+                if not GITHUB_REPO or "YOUR_USERNAME" in GITHUB_REPO:
                     if self.manual and not self._cancelled:
                         self.checkFailed.emit("Update repository URL is not configured yet.")
                     return
@@ -106,7 +116,7 @@ class UpdateCheckWorker(DaemonWorker):
                 "Accept": "application/vnd.github+json",
             },
         )
-        with urllib.request.urlopen(req, timeout=6) as resp:
+        with urllib.request.urlopen(req, timeout=6, context=_ssl_context()) as resp:
             data = json.loads(resp.read(MAX_REPLY_BYTES).decode("utf-8"))
 
         tag = str(data.get("tag_name") or data.get("name") or "").strip()
@@ -138,7 +148,7 @@ class UpdateCheckWorker(DaemonWorker):
             json_url,
             headers={"User-Agent": "LumaPlayer-AutoUpdater/1.0"},
         )
-        with urllib.request.urlopen(req, timeout=6) as resp:
+        with urllib.request.urlopen(req, timeout=6, context=_ssl_context()) as resp:
             data = json.loads(resp.read(MAX_REPLY_BYTES).decode("utf-8"))
 
         version = str(data.get("version", "")).strip().lstrip("vV")

@@ -111,9 +111,24 @@ class Collapsible(QWidget):
             self._shown_h = height
             self.setFixedHeight(height)
         self._place()
-        visible = k > 0.001
+        self._sync_visible()
+
+    def _sync_visible(self):
+        # A wrapper that has not been put into a layout yet has no parent, which makes it a
+        # top-level window: calling setVisible(True) then maps a real, bordered native window
+        # (titled with the application name) for a split second at start-up. Only a wrapper that
+        # already lives inside the window may change its own visibility; until then it simply
+        # shows up together with its parent.
+        if self.isWindow():
+            return
+        visible = clamp(self.open.value) > 0.001
         if self.isHidden() == visible:
             self.setVisible(visible)
+
+    def event(self, event):
+        if event.type() == QEvent.ParentChange:
+            self._sync_visible()
+        return super().event(event)
 
     def _place(self):
         if self.child is None:
@@ -198,8 +213,8 @@ class SubtitleStrip(QWidget):
             self._shown_h = height
             self.setFixedHeight(height)
         visible = k > 0.001
-        if self.isHidden() == visible:
-            self.setVisible(visible)
+        if self.isHidden() == visible and (not visible or not self.isWindow()):
+            self.setVisible(visible)   # never map it as a stray top-level window
 
     def _font(self, px):
         px = max(8, int(px))

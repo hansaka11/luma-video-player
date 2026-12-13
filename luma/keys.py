@@ -41,6 +41,17 @@ BINDINGS = [
     ("Backspace", "reset_speed"),
     ("F1", "show_shortcuts"),
     ("?", "show_shortcuts"),
+    ("Ctrl+S", "take_screenshot"),
+    ("I", "toggle_mini_player"),
+    ("Alt+M", "toggle_mini_player"),
+    ("Ctrl+B", "add_bookmark"),
+    ("Ctrl+Shift+B", "add_named_bookmark"),
+    (".", "next_frame"),
+    (",", "previous_frame"),
+    ("Ctrl+0", "reset_zoom"),
+    ("Ctrl+=", "zoom_in"),
+    ("Ctrl++", "zoom_in"),
+    ("Ctrl+-", "zoom_out"),
 ] + [(str(n), "jump_to_fraction", n / 10.0) for n in range(1, 10)] + [("0", "jump_to_fraction", 0.0)]
 
 # the help sheet: two columns of (section, [(key caps, what it does), ...])
@@ -57,6 +68,8 @@ SHEET = [
             ("[ ]", "Slower / faster"),
             ("Backspace", "Back to normal speed"),
             ("B", "Loop a section (press for A, then B)"),
+            (", .", "Back / forward one frame"),
+            ("Ctrl B", "Bookmark this scene (Shift: name it)"),
         ]),
         ("Playlist", [
             ("N P", "Next / previous video"),
@@ -76,7 +89,10 @@ SHEET = [
             ("F", "Full screen (or double-click)"),
             ("Esc", "Leave full screen"),
             ("H", "Hide the interface"),
-            ("A", "Picture: fit or fill the window"),
+            ("I", "Mini player in the corner"),
+            ("A", "Aspect: Fit, 16:9, 21:9, 4:3, Stretch"),
+            ("Ctrl ± 0", "Zoom in / out, reset (or Ctrl + wheel)"),
+            ("Ctrl S", "Screenshot of the frame"),
             ("T", "Switch theme"),
             ("Ctrl O", "Open videos"),
             ("Ctrl Shift O", "Add a folder"),
@@ -85,7 +101,8 @@ SHEET = [
     ],
 ]
 
-SHEET_TIP = "Mouse: click plays or pauses, the wheel changes the volume, right-click opens every option."
+SHEET_TIP = ("Mouse: click plays or pauses, the wheel changes the volume, Ctrl + wheel zooms "
+             "(drag to pan), right-click opens every option.")
 
 
 def bind_shortcuts(window):

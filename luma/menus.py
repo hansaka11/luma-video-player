@@ -5,7 +5,7 @@ from functools import partial
 
 from PyQt5.QtCore import QPoint, Qt
 from PyQt5.QtGui import QIcon, QPixmap
-from PyQt5.QtWidgets import QMenu
+from PyQt5.QtWidgets import QMenu, QSystemTrayIcon
 
 from .config import ASPECTS, REPEAT_NAMES, SPEEDS
 from .icons import make_icon
@@ -52,6 +52,45 @@ def popup_above(menu, widget, align="left"):
     menu.exec_(widget.mapToGlobal(QPoint(x, 0)) - QPoint(0, size.height() + 8))
 
 
+def populate_embedded_subtitles(p, menu):
+    """mpv's own subtitle tracks (embedded in an .mkv, or picked up next to the file)."""
+    tracks = p.media_player.subtitleTracks()
+    add_item(menu, "Off", partial(p.select_embedded_subtitle, None), checked=p._embedded_sid is None)
+    if not tracks:
+        add_item(menu, "This video has no embedded subtitles", lambda: None, enabled=False)
+        return
+    menu.addSeparator()
+    for index, track in enumerate(tracks, 1):
+        add_item(menu, p.track_label(track, index), partial(p.select_embedded_subtitle, track["id"]),
+                 checked=track["id"] == p._embedded_sid)
+
+
+def populate_audio_tracks(p, menu):
+    tracks = p.media_player.audioTracks()
+    if not tracks:
+        add_item(menu, "No audio track", lambda: None, enabled=False)
+        return
+    for index, track in enumerate(tracks, 1):
+        add_item(menu, p.track_label(track, index), partial(p.select_audio_track, track["id"]),
+                 checked=track["selected"])
+
+
+def populate_sleep_menu(p, menu):
+    from .features import SLEEP_CHOICES   # local import: features imports this module's neighbours
+
+    current = p._sleep_mode
+    if current is not None:
+        head = menu.addAction("Pausing in %s" % p.sleep_remaining_text())
+        head.setIcon(_blank())
+        head.setEnabled(False)
+        menu.addSeparator()
+    for choice, label in SLEEP_CHOICES:
+        add_item(menu, label, partial(p.set_sleep_timer, choice), checked=current == choice)
+    add_item(menu, "Off", partial(p.set_sleep_timer, None), checked=current is None)
+    menu.addSeparator()
+    add_item(menu, "Close Luma when it ends", p.toggle_sleep_close, checked=p.sleep_close)
+
+
 def populate_subtitle_menu(p, menu):
     has = p.track is not None
     head = menu.addAction(p.sub_name or "No subtitles loaded")
@@ -60,6 +99,7 @@ def populate_subtitle_menu(p, menu):
     menu.addSeparator()
     add_item(menu, "Load subtitle file…", p.load_subtitle_dialog)
     add_item(menu, "Show subtitles", p.toggle_subtitles, "C", checked=has and p.subs_enabled, enabled=has)
+    populate_embedded_subtitles(p, add_submenu(menu, "Embedded subtitles"))
     menu.addSeparator()
     add_item(menu, "Show earlier (−0.5 s)", partial(p.change_sub_delay, -500), enabled=has)
     add_item(menu, "Show later (+0.5 s)", partial(p.change_sub_delay, 500), enabled=has)
@@ -70,8 +110,36 @@ def populate_subtitle_menu(p, menu):
     add_item(menu, "Remove subtitles", p.clear_subtitles, enabled=has)
 
 
+def populate_sound_menu(p, menu):
+    add_item(menu, "Equalizer…", p.toggle_equalizer)
+    add_item(menu, "Night Mode (Dialogue Boost)", p.toggle_night_mode, checked=p.night_mode_on())
+    add_item(menu, "Smooth Track Fade", p.toggle_track_fade, checked=p.track_fade)
+
+
+def populate_bookmarks_menu(p, menu):
+    from .util import format_time
+
+    has_media = bool(p._media_key())
+    add_item(menu, "Bookmark this scene", p.add_bookmark, "Ctrl+B", enabled=has_media)
+    add_item(menu, "Bookmark with a name…", p.add_named_bookmark, "Ctrl+Shift+B", enabled=has_media)
+    marks = p.bookmarks()
+    if not marks:
+        menu.addSeparator()
+        add_item(menu, "No bookmarks in this video yet", lambda: None, enabled=False)
+        return
+    menu.addSeparator()
+    for ms, label in marks:
+        add_item(menu, "%s   %s" % (format_time(ms), label), partial(p.jump_to_bookmark, ms))
+    menu.addSeparator()
+    remove = add_submenu(menu, "Delete a bookmark")
+    for ms, label in marks:
+        add_item(remove, "%s   %s" % (format_time(ms), label), partial(p.delete_bookmark, ms))
+    add_item(menu, "Clear all bookmarks", p.clear_bookmarks)
+
+
 def populate_main_menu(p, menu):
     playing = p.is_playing()
+    has_video = bool(p.media_player._active_file) and not p.media_player.isAudioOnly()
     add_item(menu, "Pause" if playing else "Play", p.toggle_playback, "Space")
     menu.addSeparator()
     add_item(menu, "Open media…", p.open_file, "Ctrl+O")
@@ -87,25 +155,58 @@ def populate_main_menu(p, menu):
         add_item(recent, "Nothing here yet", lambda: None, enabled=False)
     menu.addSeparator()
     populate_subtitle_menu(p, add_submenu(menu, "Subtitles"))
+    populate_audio_tracks(p, add_submenu(menu, "Audio track"))
+    populate_sound_menu(p, add_submenu(menu, "Sound"))
     speed = add_submenu(menu, "Playback speed")
     for rate in SPEEDS:
         add_item(speed, "%g×" % rate, partial(p.set_speed, rate), checked=abs(rate - p.speed) < 1e-6)
     picture = add_submenu(menu, "Picture")
-    for index, (name, _) in enumerate(ASPECTS):
+    for index, (name, _kind, _ratio) in enumerate(ASPECTS):
         add_item(picture, name, partial(p.set_aspect, index), checked=index == p.aspect_idx, hint="A" if index == 0 else "")
+    picture.addSeparator()
+    zoomed = p.video_host.zoom() > 1.0
+    add_item(picture, "Zoom in", p.zoom_in, "Ctrl+Wheel")
+    add_item(picture, "Zoom out", p.zoom_out, enabled=zoomed)
+    add_item(picture, "Reset zoom (%.1f×)" % p.video_host.zoom() if zoomed else "Reset zoom", p.reset_zoom, "Ctrl+0", enabled=zoomed)
+    picture.addSeparator()
+    add_item(picture, "Next frame", p.next_frame, ".", enabled=has_video)
+    add_item(picture, "Previous frame", p.previous_frame, ",", enabled=has_video)
+    picture.addSeparator()
+    add_item(picture, "Brightness, contrast, saturation…", p.show_picture_adjust)
+    add_item(menu, "Take screenshot", p.take_screenshot, "Ctrl+S")
+    add_item(menu, "Open screenshots folder", p.open_captures_folder)
     repeat = add_submenu(menu, "Repeat")
     for mode, label in REPEAT_NAMES.items():
         add_item(repeat, label.capitalize(), partial(p.set_repeat, mode), checked=mode == p.repeat_mode, hint="R" if mode == 0 else "")
     add_item(menu, "Shuffle", p.toggle_shuffle, "S", checked=p.shuffle)
     add_item(menu, "Loop a section (A–B)", p.toggle_ab_loop, "B", checked=p.loop_a is not None)
+    marks = p.bookmarks()
+    populate_bookmarks_menu(p, add_submenu(menu, "Bookmarks" + ("  ·  %d" % len(marks) if marks else "")))
+    populate_sleep_menu(p, add_submenu(menu, "Sleep timer" + ("  ·  %s" % p.sleep_remaining_text() if p._sleep_mode is not None else "")))
     menu.addSeparator()
+    add_item(menu, "Mini player", p.toggle_mini_player, "I", checked=p._mini)
     add_item(menu, "Hide the interface", p.toggle_cinema, "H", checked=p.cinema)
     add_item(menu, "Always on top", p.toggle_pin, checked=p.pin_button.isChecked())
     theme = add_submenu(menu, "Theme")
     for name in THEMES:
         add_item(theme, name, partial(p.apply_theme, name), checked=name == p.theme_name, hint="T" if name == "Normal" else "")
+    from .features import RESUME_MODES, VIS_MODES
+
+    visual = add_submenu(menu, "Visualizer style")
+    for key, label in VIS_MODES:
+        add_item(visual, label, partial(p.set_visualizer_mode, key), checked=key == p.vis_mode)
     add_item(menu, "Smooth animations", p.toggle_animations, checked=Motion.enabled)
-    add_item(menu, "Resume where I left off", p.toggle_resume, checked=p.resume_enabled)
+    options = add_submenu(menu, "Player options")
+    add_item(options, "Queue the next episodes automatically", p.toggle_series_queue, checked=p.series_queue)
+    add_item(options, "Offer YouTube links from the clipboard", p.toggle_clipboard_watch, checked=p.clipboard_watch)
+    add_item(options, "Minimize to the system tray", p.toggle_tray_minimize, checked=p.tray_minimize,
+             enabled=QSystemTrayIcon.isSystemTrayAvailable())
+    resume = add_submenu(menu, "Resume playback")
+    current = p.resume_mode if p.resume_enabled else "off"
+    for key, label in RESUME_MODES:
+        add_item(resume, label, partial(p.set_resume_mode, key), checked=key == current)
+    resume.addSeparator()
+    add_item(resume, "Only videos longer than 5 minutes", lambda: None, enabled=False)
     menu.addSeparator()
     add_item(menu, "Keyboard shortcuts", p.show_shortcuts, "F1")
 

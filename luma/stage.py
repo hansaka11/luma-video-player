@@ -7,19 +7,37 @@ from PyQt5.QtGui import (
     QColor,
     QFont,
     QFontMetrics,
+    QLinearGradient,
     QPainter,
+    QPainterPath,
     QPen,
     QPixmap,
     QPolygonF,
     QRadialGradient,
+    QRegion,
 )
 from PyQt5.QtWidgets import QFrame, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from .icons import paint_icon
 from .motion import Glide, Motion, Spring, Ticker, clamp, damp, ease_out, lerp
+from .streams import display_title
 from .theme import C, col, rpx, ui_font
 from .util import format_time
 from .widgets import IconButton
+
+def rounded_region(rect, radius):
+    """A QRegion shaped like `rect` with round corners of `radius` px (None for a square rect).
+
+    Built once per resize / theme change / mode change, never per frame. On a native widget
+    setMask() becomes a Windows window region (SetWindowRgn), which clips the video surface - and
+    libmpv's own child window inside it - in the compositor, at no cost per frame."""
+    if radius <= 0.5 or rect.width() <= 0 or rect.height() <= 0:
+        return None
+    radius = min(float(radius), rect.width() / 2.0, rect.height() / 2.0)
+    path = QPainterPath()
+    path.addRoundedRect(QRectF(rect), radius, radius)
+    return QRegion(path.toFillPolygon().toPolygon())
+
 
 STAGE_TEXT = QColor("#ece9e2")
 STAGE_MUTED = QColor("#a9a49a")
@@ -27,12 +45,21 @@ STAGE_MUTED = QColor("#a9a49a")
 
 # ---------------------------------------------------------------- video surface
 class VideoSurface(QWidget):
-    """Native child window hosting the embedded libmpv video output."""
+    """Native child window hosting the embedded libmpv video output.
+
+    Mouse: a click plays / pauses, a double-click goes full screen, the wheel changes the volume,
+    Ctrl + wheel zooms. While the picture is zoomed in, dragging with the left button pans it;
+    the click is then sent on release, and only if the mouse did not travel (a pan is no click)."""
 
     clicked = pyqtSignal()
     double_clicked = pyqtSignal()
     context_requested = pyqtSignal(QPoint)
     wheeled = pyqtSignal(int)
+    zoom_wheeled = pyqtSignal(int, QPoint)   # (notches, cursor in this surface's coordinates)
+    drag_started = pyqtSignal()   # the left button moved a few pixels while held (moves the mini player)
+    pan_moved = pyqtSignal(QPoint)           # pixels the pointer travelled since the last report
+
+    PAN_SLOP = 3
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -44,22 +71,83 @@ class VideoSurface(QWidget):
         self.setMouseTracking(True)
         self.setAcceptDrops(True)
         self._wheel = 0
+        self._zoom_wheel = 0
+        self._press_at = None
+        self.pan_enabled = False     # set by the VideoHost while the picture is zoomed in
+        self._pan_last = None
+        self._panning = False
 
     def paintEngine(self):
         # libmpv renders directly into this native HWND; prevent Qt from painting over it
         return None
 
+    def set_pan_enabled(self, on):
+        on = bool(on)
+        if on == self.pan_enabled:
+            return
+        self.pan_enabled = on
+        if not on:
+            self._pan_last = None
+            self._panning = False
+        self.setCursor(Qt.OpenHandCursor if on else Qt.ArrowCursor)
+
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
-            self.clicked.emit()
+            self._press_at = event.globalPos()
+            if self.pan_enabled:
+                self._pan_last = event.globalPos()
+                self._panning = False   # the click waits for the release
+            else:
+                self.clicked.emit()
         elif event.button() == Qt.RightButton:
             self.context_requested.emit(event.globalPos())
 
+    def mouseMoveEvent(self, event):
+        if self._pan_last is not None and event.buttons() & Qt.LeftButton:
+            if not self._panning and self._press_at is not None and \
+                    (event.globalPos() - self._press_at).manhattanLength() > self.PAN_SLOP:
+                self._panning = True
+                self.setCursor(Qt.ClosedHandCursor)
+            if self._panning:
+                delta = event.globalPos() - self._pan_last
+                self._pan_last = event.globalPos()
+                if not delta.isNull():
+                    self.pan_moved.emit(delta)
+            super().mouseMoveEvent(event)
+            return
+        start = self._press_at
+        if start is not None and event.buttons() & Qt.LeftButton:
+            if (event.globalPos() - start).manhattanLength() > 6:
+                self._press_at = None
+                self.drag_started.emit()
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self._pan_last is not None:
+            was_pan = self._panning
+            self._pan_last = None
+            self._panning = False
+            self.setCursor(Qt.OpenHandCursor if self.pan_enabled else Qt.ArrowCursor)
+            if not was_pan:
+                self.clicked.emit()
+        self._press_at = None
+        super().mouseReleaseEvent(event)
+
     def mouseDoubleClickEvent(self, event):
         if event.button() == Qt.LeftButton:
+            self._pan_last = None
+            self._panning = False
             self.double_clicked.emit()
 
     def wheelEvent(self, event):
+        if event.modifiers() & Qt.ControlModifier:
+            self._zoom_wheel += event.angleDelta().y()
+            steps = int(self._zoom_wheel / 120)
+            if steps:
+                self._zoom_wheel -= steps * 120
+                self.zoom_wheeled.emit(steps, event.pos())
+            event.accept()
+            return
         self._wheel += event.angleDelta().y()
         steps = int(self._wheel / 120)
         if steps:
@@ -83,16 +171,16 @@ class VideoSurface(QWidget):
 
 # ---------------------------------------------------------------- animated audio visualizer stage
 class AudioStage(QWidget):
-    """Animated stage shown when playing audio-only files (MP3, FLAC, WAV, etc.).
+    """Animated stage with an ambient aurora light backdrop when playing audio-only files.
 
-    The spectrum visualizer normally sits on top of it and hides it completely; the stage only
-    animates while it is actually visible (`set_covered(False)`), so playing audio never pays for
-    two animated scenes."""
+    The aurora backdrop is rendered into a compact offscreen buffer and smoothly scaled up,
+    giving silky diffused light motion with negligible CPU/GPU cost on low-end machines."""
 
     clicked = pyqtSignal()
     double_clicked = pyqtSignal()
     context_requested = pyqtSignal(QPoint)
     wheeled = pyqtSignal(int)
+    drag_started = pyqtSignal()   # the left button moved a few pixels while held (moves the mini player)
 
     BAR_COUNT = 44
 
@@ -111,15 +199,22 @@ class AudioStage(QWidget):
         self._energy = Glide(0.0, self)
         self._energy.changed.connect(self._energy_changed)
         self._bars = [0.12] * self.BAR_COUNT
+        self._aurora_pix = None
+        self._aurora_key = None
 
         self._ticker = Ticker(self._step)
         Motion.watch(self._motion_changed)
 
     # -- API
     def set_track(self, title, meta=""):
-        self._title = title or ""
+        """`title` may also be a path or stream URL: it is shown through display_title(), so a
+        YouTube / googlevideo URL appears as its real title and never as a query string."""
+        self._title = display_title(title) if title else ""
         self._meta = meta or ""
         self.update()
+
+    def meta(self):
+        return self._meta
 
     def set_meta(self, meta):
         self._meta = meta or ""
@@ -201,11 +296,31 @@ class AudioStage(QWidget):
         return True
 
     # -- input
+    # The stage only reports what the mouse did; the window decides what that means:
+    #   clicked           -> play / pause (after a short wait, so a double-click can cancel it)
+    #   double_clicked    -> full screen (or back to the window from the mini player)
+    #   context_requested -> the main menu
+    #   wheeled           -> volume
+    #   drag_started      -> moves the borderless mini player
+    # No click ever changes the visualizer style: that is chosen in More > Visualizer style.
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
+            self._press_at = event.globalPos()
             self.clicked.emit()
         elif event.button() == Qt.RightButton:
             self.context_requested.emit(event.globalPos())
+
+    def mouseMoveEvent(self, event):
+        start = getattr(self, "_press_at", None)
+        if start is not None and event.buttons() & Qt.LeftButton:
+            if (event.globalPos() - start).manhattanLength() > 6:
+                self._press_at = None
+                self.drag_started.emit()
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        self._press_at = None
+        super().mouseReleaseEvent(event)
 
     def mouseDoubleClickEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -231,16 +346,96 @@ class AudioStage(QWidget):
     def dropEvent(self, event):
         self.window().dropEvent(event)
 
+    # -- aurora backdrop (low-res cached offscreen buffer for zero-lag low-end performance)
+    def _aurora_layer(self, w, h, energy):
+        bw = max(96, min(260, int(w // 5)))
+        bh = max(54, min(160, int(h // 5)))
+        accent = QColor(C["accent"])
+        phase_q = int(round(self._phase * 14.0))
+        energy_q = int(round(clamp(energy) * 12.0))
+        key = (bw, bh, accent.rgba(), phase_q, energy_q)
+        if key == self._aurora_key and self._aurora_pix is not None:
+            return self._aurora_pix
+
+        pix = QPixmap(bw, bh)
+        pix.fill(QColor("#050608"))
+
+        q = QPainter(pix)
+        q.setRenderHint(QPainter.Antialiasing)
+        q.setPen(Qt.NoPen)
+
+        t = phase_q / 14.0
+        en = energy_q / 12.0
+        hue = accent.hsvHue()
+        if hue >= 0:
+            harmonic = QColor.fromHsv((hue + 34) % 360, min(255, int(accent.saturation() * 0.92 + 20)), accent.value())
+        else:
+            harmonic = QColor("#4A7DFF")
+
+        # 1. Primary theme-tinted aurora curtain drifting across upper-left to center
+        c1 = QPointF(
+            bw * (0.34 + 0.16 * math.sin(t * 0.42)),
+            bh * (0.32 + 0.14 * math.cos(t * 0.31)),
+        )
+        r1 = max(bw, bh) * (0.58 + 0.08 * en)
+        g1 = QRadialGradient(c1, r1)
+        g1.setColorAt(0.0, QColor(accent.red(), accent.green(), accent.blue(), int(46 + 34 * en)))
+        g1.setColorAt(0.55, QColor(accent.red(), accent.green(), accent.blue(), int(16 + 14 * en)))
+        g1.setColorAt(1.0, QColor(0, 0, 0, 0))
+        q.setBrush(g1)
+        q.drawEllipse(c1, r1, r1 * 0.78)
+
+        # 2. Secondary harmonic aurora ribbon drifting across upper-right
+        c2 = QPointF(
+            bw * (0.68 + 0.16 * math.cos(t * 0.36 + 1.1)),
+            bh * (0.38 + 0.15 * math.sin(t * 0.27 + 0.6)),
+        )
+        r2 = max(bw, bh) * (0.54 + 0.07 * en)
+        g2 = QRadialGradient(c2, r2)
+        g2.setColorAt(0.0, QColor(harmonic.red(), harmonic.green(), harmonic.blue(), int(38 + 30 * en)))
+        g2.setColorAt(0.55, QColor(harmonic.red(), harmonic.green(), harmonic.blue(), int(12 + 12 * en)))
+        g2.setColorAt(1.0, QColor(0, 0, 0, 0))
+        q.setBrush(g2)
+        q.drawEllipse(c2, r2, r2 * 0.72)
+
+        # 3. Lower-horizon aurora wash (illuminates behind the Liquid Glass FloatingBar in fullscreen)
+        c3 = QPointF(
+            bw * (0.50 + 0.18 * math.sin(t * 0.25 + 2.2)),
+            bh * 0.92,
+        )
+        r3 = bw * 0.65
+        g3 = QRadialGradient(c3, r3)
+        g3.setColorAt(0.0, QColor(accent.red(), accent.green(), accent.blue(), int(34 + 28 * en)))
+        g3.setColorAt(0.65, QColor(harmonic.red(), harmonic.green(), harmonic.blue(), int(10 + 10 * en)))
+        g3.setColorAt(1.0, QColor(0, 0, 0, 0))
+        q.setBrush(g3)
+        q.drawEllipse(c3, r3, bh * 0.44)
+
+        # 4. Gentle top vignette so title bar / top HUD remains super legible
+        vig = QLinearGradient(0.0, 0.0, 0.0, bh * 0.28)
+        vig.setColorAt(0.0, QColor(5, 6, 8, 130))
+        vig.setColorAt(1.0, QColor(5, 6, 8, 0))
+        q.fillRect(QRectF(0.0, 0.0, bw, bh * 0.28), vig)
+
+        q.end()
+        self._aurora_pix = pix
+        self._aurora_key = key
+        return pix
+
     # -- painting
     def paintEvent(self, _):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         p.setRenderHint(QPainter.TextAntialiasing)
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
 
         w, h = self.width(), self.height()
-        p.fillRect(self.rect(), QColor("#050608"))
-
         energy = self._energy.value
+
+        # Ambient Aurora Backdrop
+        aurora = self._aurora_layer(w, h, energy)
+        p.drawPixmap(self.rect(), aurora)
+
         cx = w / 2.0
         cy = h * 0.44
         center = QPointF(cx, cy)
@@ -248,8 +443,8 @@ class AudioStage(QWidget):
         # Ambient radial glow
         glow_r = min(w, h) * 0.36 + 22.0 * energy * (0.5 + 0.5 * math.sin(self._phase * 2.1))
         glow = QRadialGradient(center, max(80.0, glow_r))
-        glow.setColorAt(0.0, col("accent", 0.16 + 0.16 * energy))
-        glow.setColorAt(0.55, col("accent", 0.05 + 0.06 * energy))
+        glow.setColorAt(0.0, col("accent", 0.18 + 0.16 * energy))
+        glow.setColorAt(0.55, col("accent", 0.06 + 0.06 * energy))
         glow.setColorAt(1.0, col("accent", 0.0))
         p.setPen(Qt.NoPen)
         p.setBrush(glow)
@@ -336,47 +531,229 @@ class AudioStage(QWidget):
 
 
 class VideoHost(QWidget):
-    """Holds the video surface and decides how big it is, so 'Fit' and 'Fill' behave the same on
-    every video backend (the backends' own aspect modes are not reliable)."""
+    """Holds the video surface and decides where the picture is, so every picture mode behaves
+    the same on every video backend.
+
+    Modes (config.ASPECTS):
+      fit / ratio / stretch - the surface covers this host; mpv fits (or stretches) inside it
+      fill / crop           - the surface is the whole picture, larger than what can be seen, and
+                              offset; its window region cuts it to this host (crop: to a band)
+    Zoom and pan never resize the native surface (a 3x zoom of a full screen 4K window would be
+    a 34-megapixel swap chain on a weak GPU); they are mpv's own video-zoom / video-pan, which
+    cost nothing. The rounded window region therefore stays exactly as it is."""
+
+    zoom_changed = pyqtSignal(float, float, float)   # (zoom factor, pan x, pan y) for mpv
 
     def __init__(self, video):
         super().__init__()
         self.video = video
         video.setParent(self)
-        self._fill = False
+        self._kind = "fit"
+        self._ratio = None
         self._native = QSize()
+        self._radius = 0.0
+        self._clip_key = None
+        self._zoom = 1.0
+        self._pan = QPointF(0.0, 0.0)   # offset of the picture's centre, in pixels of this host
+
+    # -- corners
+    def set_corner_radius(self, radius):
+        """Round the corners of the picture (0 = square, used in full screen / cinema mode)."""
+        radius = max(0.0, float(radius))
+        if radius != self._radius:
+            self._radius = radius
+            self._apply_clip()
+            self.update()
+
+    def _apply_clip(self):
+        """The native video surface ignores style sheets and the masks of its (non-native)
+        parents, so it gets its own window region: this host's rounded rect (cut down to the
+        band in crop mode), mapped into the surface's coordinates (in Fill / crop mode the
+        surface is larger than the host and offset)."""
+        video = self.video
+        geo = video.geometry()
+        view = self.view_rect()
+        key = (self._radius, self.width(), self.height(), geo.x(), geo.y(), geo.width(), geo.height(),
+               view.x(), view.y(), view.width(), view.height())
+        if key == self._clip_key:
+            return
+        self._clip_key = key
+        region = rounded_region(self.rect(), self._radius)
+        if view != self.rect():
+            region = (region if region is not None else QRegion(self.rect())).intersected(QRegion(view))
+        if region is None:
+            video.clearMask()
+            return
+        region.translate(-geo.x(), -geo.y())
+        video.setMask(region.intersected(QRegion(video.rect())))
+
+    # -- picture mode
+    def set_mode(self, kind, ratio=None):
+        kind = kind if kind in ("fit", "fill", "ratio", "crop", "stretch") else "fit"
+        self._kind = kind
+        self._ratio = float(ratio) if ratio else None
+        self._pan = QPointF(0.0, 0.0)
+        self._layout()
+        self._emit_zoom()
+        self.update()
+
+    def mode(self):
+        return self._kind, self._ratio
 
     def set_fill(self, on):
-        self._fill = bool(on)
-        self._layout()
+        """Older API: True = Fill (Crop), False = Fit."""
+        self.set_mode("fill" if on else "fit")
 
     def is_fill(self):
-        return self._fill
+        return self._kind == "fill"
 
     def set_native(self, size):
         """The video's own size in pixels (an invalid size when unknown)."""
         self._native = QSize(size) if size is not None else QSize()
         self._layout()
+        self._emit_zoom()
+
+    def _aspect(self):
+        """The shape the picture is shown with (None while the video size is unknown)."""
+        if self._kind == "ratio" and self._ratio:
+            return self._ratio
+        if self._native.width() > 0 and self._native.height() > 0:
+            return self._native.width() / float(self._native.height())
+        return None
+
+    @staticmethod
+    def _fitted(box, aspect, expand=False):
+        """The largest (or, expanding, the smallest covering) rect of `aspect` centred in `box`."""
+        w, h = float(box.width()), float(box.height())
+        if w <= 0 or h <= 0 or not aspect:
+            return QRectF(box)
+        if (w / h > aspect) != expand:
+            fw, fh = h * aspect, h
+        else:
+            fw, fh = w, w / aspect
+        return QRectF(box.x() + (w - fw) / 2.0, box.y() + (h - fh) / 2.0, fw, fh)
+
+    def _band(self):
+        """crop mode: the band of the forced shape that is fitted into the window."""
+        return self._fitted(self.rect(), self._ratio or (21.0 / 9.0))
+
+    def _base_rect(self):
+        """Where the whole picture is at zoom 1, in this widget's coordinates (float)."""
+        box = self.rect()
+        aspect = self._aspect()
+        kind = self._kind
+        if kind == "stretch" or aspect is None:
+            return QRectF(box)
+        if kind == "fill":
+            return self._fitted(box, aspect, expand=True)
+        if kind == "crop":
+            band = self._band()
+            if aspect >= (self._ratio or 21.0 / 9.0) - 1e-3:
+                return self._fitted(box, aspect)          # already as wide as the band: just fit it
+            w = band.width()
+            h = w / aspect
+            return QRectF(band.center().x() - w / 2.0, band.center().y() - h / 2.0, w, h)
+        return self._fitted(box, aspect)                  # fit / ratio
+
+    def view_rect(self):
+        """The part of this widget the picture may show in (the band in crop mode)."""
+        if self._kind == "crop" and self._aspect() is not None and \
+                self._aspect() < (self._ratio or 21.0 / 9.0) - 1e-3:
+            return self._band().toAlignedRect().intersected(self.rect())
+        return self.rect()
 
     def picture_rect(self):
-        """Where the picture is, in this widget's coordinates (it may stick out when filling)."""
-        box = self.rect()
+        """Where the picture is, in this widget's coordinates (it may stick out when filling or zoomed)."""
         if self._native.width() <= 0 or self._native.height() <= 0:
-            return box
-        size = QSize(self._native)
-        size.scale(box.size(), Qt.KeepAspectRatioByExpanding if self._fill else Qt.KeepAspectRatio)
-        rect = QRect(QPoint(0, 0), size)
-        rect.moveCenter(box.center())
-        return rect
+            if not (self._kind == "ratio" and self._ratio):
+                return self.rect()
+        base = self._base_rect()
+        z = self._zoom
+        w, h = base.width() * z, base.height() * z
+        c = base.center() + self._pan
+        return QRectF(c.x() - w / 2.0, c.y() - h / 2.0, w, h).toAlignedRect()
 
     def visible_picture(self):
         """The part of the picture that can be seen."""
-        return self.picture_rect().intersected(self.rect())
+        return self.picture_rect().intersected(self.view_rect())
 
+    # -- zoom and pan
+    def zoom(self):
+        return self._zoom
+
+    def pan(self):
+        return QPointF(self._pan)
+
+    def set_zoom(self, factor, anchor=None):
+        """Zoom to `factor` (clamped by the caller), keeping the picture point under `anchor`
+        (a point in this widget) where it is."""
+        factor = max(1.0, float(factor))
+        old = self._zoom
+        if anchor is not None and old > 0:
+            base = self._base_rect()
+            centre = base.center() + self._pan
+            a = QPointF(anchor)
+            # the picture point under the anchor, as a fraction of the picture size ...
+            ux = (a.x() - centre.x()) / max(1.0, base.width() * old)
+            uy = (a.y() - centre.y()) / max(1.0, base.height() * old)
+            # ... stays under the anchor at the new size
+            new_centre = QPointF(a.x() - ux * base.width() * factor, a.y() - uy * base.height() * factor)
+            self._pan = new_centre - base.center()
+        self._zoom = factor
+        if factor <= 1.0001:
+            self._zoom = 1.0
+            self._pan = QPointF(0.0, 0.0)
+        self._clamp_pan()
+        self._emit_zoom()
+
+    def pan_by(self, delta):
+        if self._zoom <= 1.0001:
+            return
+        self._pan = self._pan + QPointF(delta)
+        self._clamp_pan()
+        self._emit_zoom()
+
+    def reset_zoom(self):
+        changed = self._zoom != 1.0 or not self._pan.isNull()
+        self._zoom = 1.0
+        self._pan = QPointF(0.0, 0.0)
+        self._emit_zoom()
+        return changed
+
+    def _clamp_pan(self):
+        """The picture may move only as far as it still covers the visible area."""
+        base = self._base_rect()
+        view = QRectF(self.view_rect())
+        w, h = base.width() * self._zoom, base.height() * self._zoom
+        # the picture centre sits on the view centre at zero pan in every mode
+        off = base.center() - view.center()
+        limit_x = max(0.0, (w - view.width()) / 2.0)
+        limit_y = max(0.0, (h - view.height()) / 2.0)
+        x = max(-limit_x - off.x(), min(limit_x - off.x(), self._pan.x())) if limit_x > 0 else 0.0
+        y = max(-limit_y - off.y(), min(limit_y - off.y(), self._pan.y())) if limit_y > 0 else 0.0
+        self._pan = QPointF(x, y)
+
+    def _emit_zoom(self):
+        """mpv's video-pan is a fraction of the zoomed picture's size."""
+        base = self._base_rect()
+        z = self._zoom
+        w, h = max(1.0, base.width() * z), max(1.0, base.height() * z)
+        self.video.set_pan_enabled(z > 1.0001) if hasattr(self.video, "set_pan_enabled") else None
+        self.zoom_changed.emit(z, self._pan.x() / w, self._pan.y() / h)
+
+    # -- geometry
     def _layout(self):
-        target = self.picture_rect() if (self._fill and self._native.width() > 0) else self.rect()
+        if self._kind == "fill" and self._native.width() > 0:
+            target = self._base_rect().toAlignedRect()
+        elif self._kind == "crop" and self.view_rect() != self.rect():
+            target = self._base_rect().toAlignedRect()   # taller than the band; the region cuts it
+        else:
+            target = self.rect()
         if self.video.geometry() != target:   # a resize storm should not re-position an unchanged surface
             self.video.setGeometry(target)
+        if self._zoom > 1.0:
+            self._clamp_pan()
+        self._apply_clip()
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -386,28 +763,128 @@ class VideoHost(QWidget):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._layout()
+        if self._zoom > 1.0:
+            self._emit_zoom()
+
+    def paintEvent(self, _):
+        # crop mode: the bars above and below the band are black, like mpv's own letterbox
+        if self._kind != "crop" or self.view_rect() == self.rect():
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(0, 0, 0))
+        p.drawRoundedRect(QRectF(self.rect()), self._radius, self._radius)
+
+
+class StageHolder(QWidget):
+    """The area inside the stage frame that holds the empty state, the video and the audio stage.
+
+    In the windowed mode of rounded themes its corners are cut to the frame's inner curve with a
+    mask, so square children (the visualizer, the aurora, the welcome screen) never poke out past
+    the frame. The mask is rebuilt only when the size or the radius changes."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._radius = 0.0
+        self._clip_size = None
+
+    def set_corner_radius(self, radius):
+        radius = max(0.0, float(radius))
+        if radius != self._radius:
+            self._radius = radius
+            self._clip_size = None
+            self._apply_clip()
+
+    def corner_radius(self):
+        return self._radius
+
+    def _apply_clip(self):
+        key = (self.width(), self.height(), self._radius)
+        if key == self._clip_size:
+            return
+        self._clip_size = key
+        region = rounded_region(self.rect(), self._radius)
+        if region is None:
+            self.clearMask()
+        else:
+            self.setMask(region)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._apply_clip()
 
 
 class StageFrame(QFrame):
-    """The rounded frame around the picture; it glows while files are dragged over the window."""
+    """The rounded frame around the picture; it glows while files are dragged over the window.
+
+    It paints its own background and rim with antialiasing (style sheet corners are drawn with an
+    aliased clip). The style sheet keeps a transparent 1 px border only so the frame's geometry -
+    and therefore the picture's position - stays exactly as before."""
 
     def __init__(self):
         super().__init__()
         self.setObjectName("videoframe")
+        self._square = False
         self.drag = Glide(0.0, self)
         self.drag.changed.connect(self.update)
 
     def set_drag(self, on):
         self.drag.spring(1.0 if on else 0.0, 0.30, 1.0)
 
+    def set_square(self, square):
+        """Square, borderless and edge to edge (full screen / cinema mode) or the themed frame."""
+        square = bool(square)
+        if square != self._square:
+            self._square = square
+            self.update()
+
+    def inner_rect(self):
+        """Where the holder sits (the area the video fills), in this frame's coordinates."""
+        layout = self.layout()
+        if layout is not None and layout.count():
+            geo = layout.itemAt(0).geometry()
+            if geo.isValid() and not geo.isEmpty():
+                return geo
+        return self.contentsRect()
+
+    def inner_radius(self):
+        """The holder's corner radius: the frame radius minus the inset, so both curves share
+        one centre and the gap between them stays even all the way round."""
+        if self._square:
+            return 0.0
+        # frame width (from the style sheet border) + layout margin; read from the live values so
+        # it is right even before the layout has re-run (e.g. straight after leaving full screen)
+        inset = self.contentsRect().left()
+        layout = self.layout()
+        if layout is not None:
+            inset += layout.contentsMargins().left()
+        return max(0.0, rpx("rvideo") - float(inset))
+
     def paintEvent(self, event):
-        super().paintEvent(event)
+        p = QPainter(self)
+        stage = col("stage")
+        if self._square:
+            p.fillRect(self.rect(), stage)
+        else:
+            p.setRenderHint(QPainter.Antialiasing)
+            radius = rpx("rvideo")
+            outer = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)   # a 1 px line on the pixel grid
+            p.setPen(QPen(col("line"), 1.0))
+            p.setBrush(stage)
+            p.drawRoundedRect(outer, max(0.0, radius - 0.5), max(0.0, radius - 0.5))
+            # a soft inner rim along the holder's edge: it outlines the clipped picture corners
+            inner_r = self.inner_radius()
+            inner = QRectF(self.inner_rect()).adjusted(-0.5, -0.5, 0.5, 0.5)
+            if inner.width() > 4 and inner.height() > 4:
+                p.setPen(QPen(QColor(0, 0, 0, 120), 1.0))
+                p.setBrush(Qt.NoBrush)
+                p.drawRoundedRect(inner, inner_r + 0.5, inner_r + 0.5)
         k = clamp(self.drag.value)
         if k <= 0.01:
             return
-        p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        radius = rpx("rvideo")
+        radius = 0.0 if self._square else rpx("rvideo")
         p.setBrush(Qt.NoBrush)
         for width, alpha in ((7.0, 0.10), (4.5, 0.18), (2.2, 0.95)):
             p.setPen(QPen(col("accent", alpha * k), width))
