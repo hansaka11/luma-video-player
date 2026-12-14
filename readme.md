@@ -247,4 +247,6 @@ Use it, change it, share it.
 
 Made by **Hansaka Nethmina** · Co-Founder of Zagan Interactive
 
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
 </div>
