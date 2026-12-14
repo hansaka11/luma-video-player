@@ -1,6 +1,7 @@
 """The main window: wires the widgets, overlays and playback together, and owns the app's state."""
 
 import locale
+import logging
 import math
 import os
 import queue
@@ -59,31 +60,94 @@ from .visualizer import AudioVisualizerWidget
 from .youtube import YouTubeDialog, find_ytdlp_executable
 
 APP_VERSION = str(__version__)
+log = logging.getLogger("luma")
+
+
+LIBMPV_NAMES = ("libmpv-2.dll", "mpv-2.dll", "mpv-1.dll")
+
+
+def _dll_folders():
+    """Where libmpv-2.dll may be, most trusted first: the folder of LumaPlayer.exe and the
+    PyInstaller bundle (frozen), or the project folder (from source). Never the current working
+    folder: that is wherever the user double-clicked a file (Downloads ...), and a DLL planted
+    there must not be loaded."""
+    folders = []
+    if getattr(sys, "frozen", False):
+        folders.append(os.path.dirname(os.path.abspath(sys.executable)))
+    meipass = getattr(sys, "_MEIPASS", "")
+    if meipass:
+        folders.append(meipass)
+    here = os.path.dirname(os.path.abspath(__file__))
+    folders += [os.path.dirname(here), here]
+    out = []
+    for folder in folders:
+        folder = os.path.normcase(os.path.abspath(folder))
+        if folder not in out and os.path.isdir(folder):
+            out.append(folder)
+    return out
+
+
+_DLL_DIR_HANDLES = []          # os.add_dll_directory() handles: kept so the folders stay registered
 
 
 def _prepare_mpv_dll():
-    """Ensure Windows locates libmpv-2.dll in the app folder or PyInstaller bundle."""
-    candidates = []
-    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
-        candidates.append(sys._MEIPASS)
-        candidates.append(os.path.dirname(sys.executable))
-    here = os.path.dirname(os.path.abspath(__file__))
-    candidates.append(here)
-    candidates.append(os.path.dirname(here))
-    candidates.append(os.getcwd())
-    seen = set()
-    for folder in candidates:
-        if folder and folder not in seen and os.path.isdir(folder):
-            seen.add(folder)
-            os.environ["PATH"] = folder + os.pathsep + os.environ.get("PATH", "")
-            if hasattr(os, "add_dll_directory"):
-                try:
-                    os.add_dll_directory(folder)
-                except OSError:
-                    pass
+    """Make libmpv-2.dll (and anything it loads) findable on any PC: every app folder goes on the
+    DLL search path and at the front of PATH (python-mpv looks there), Unicode and spaces in the
+    path included. player.py did the same before anything was imported; doing it here too keeps
+    `python -m luma.window` and tests working."""
+    path_parts = os.environ.get("PATH", "").split(os.pathsep)
+    known = {os.path.normcase(part) for part in path_parts if part}
+    front = []
+    for folder in _dll_folders():
+        if os.path.normcase(folder) not in known:
+            front.append(folder)
+        if hasattr(os, "add_dll_directory"):
+            try:
+                _DLL_DIR_HANDLES.append(os.add_dll_directory(folder))
+            except OSError:
+                pass
+    if front:
+        os.environ["PATH"] = os.pathsep.join(front + path_parts)
+
+
+def _describe_dll_error(exc):
+    """A reason a person can act on, from a Windows loader error."""
+    code = getattr(exc, "winerror", None)
+    if code == 193:
+        return "libmpv-2.dll is for a different processor type (32-bit / 64-bit) than Luma Player"
+    if code == 126:
+        return "libmpv-2.dll or a file it needs could not be found"
+    if code == 127:
+        return "libmpv-2.dll is too old for this version of Luma Player"
+    if code in (5, 1260):
+        return "Windows blocked libmpv-2.dll (antivirus or an app-control policy)"
+    return str(exc) or exc.__class__.__name__
+
+
+def _preload_libmpv():
+    """Load libmpv-2.dll by its full path before python-mpv asks for it, so the copy shipped with
+    Luma is the one used (not another mpv on PATH). Returns (path, reason): reason is "" when it
+    loaded, else why not."""
+    if sys.platform != "win32":
+        return "", ""
+    import ctypes
+
+    last = ""
+    for folder in _dll_folders():
+        for name in LIBMPV_NAMES:
+            path = os.path.join(folder, name)
+            if not os.path.isfile(path):
+                continue
+            try:
+                ctypes.CDLL(path)          # full path: its own folder is searched for its dependencies
+                return path, ""
+            except OSError as exc:
+                last = _describe_dll_error(exc)
+    return "", last or "libmpv-2.dll was not found next to Luma Player"
 
 
 _prepare_mpv_dll()
+LIBMPV_PATH, _LIBMPV_LOAD_ERR = _preload_libmpv()
 try:
     locale.setlocale(locale.LC_NUMERIC, "C")
 except locale.Error:
@@ -91,9 +155,9 @@ except locale.Error:
 
 try:
     import mpv
-except Exception as _mpv_import_error:  # pragma: no cover
+except Exception as _mpv_import_error:  # pragma: no cover - depends on the PC
     mpv = None
-    _MPV_IMPORT_ERR = _mpv_import_error
+    _MPV_IMPORT_ERR = _LIBMPV_LOAD_ERR or _describe_dll_error(_mpv_import_error)
 else:
     _MPV_IMPORT_ERR = None
 
@@ -144,11 +208,7 @@ class MpvPlayerBackend(QObject):
     def __init__(self, video_widget, parent=None):
         super().__init__(parent)
         if mpv is None:
-            raise RuntimeError(
-                "Could not load python-mpv / libmpv-2.dll (%s). "
-                "Install python-mpv and place libmpv-2.dll in the luma-video-player folder."
-                % _MPV_IMPORT_ERR
-            )
+            raise RuntimeError(_MPV_IMPORT_ERR or "libmpv could not be loaded")
 
         self._video_widget = video_widget
         self._state = self.StoppedState
@@ -1083,6 +1143,9 @@ class VideoPlayer(FramelessMixin, PremiumMixin, PowerMixin, FeaturesMixin, Build
         super().__init__()
         self.fx = None
         self.settings = QSettings(ORG_NAME, "Player")
+        if self.settings.status() != QSettings.NoError:     # unreadable store: start from defaults
+            log.warning("settings could not be read (status %s): using defaults", self.settings.status())
+            self.settings.clear()
         self.library = Library(self.settings)
         Motion.enabled = self._flag("animations", True)
         self.setWindowTitle(f"{APP_NAME} v{APP_VERSION}")
@@ -1137,8 +1200,20 @@ class VideoPlayer(FramelessMixin, PremiumMixin, PowerMixin, FeaturesMixin, Build
 
         self._header_title_lbl = self._find_header_title_label()
 
-        # ---- initialize embedded libmpv backend using the final child HWND
-        self.media_player = MpvPlayerBackend(self.video_widget, self)
+        # ---- the playback engine: libmpv, or (if it cannot start on this PC) QtMultimedia, so the
+        # player always opens and plays instead of failing with a traceback
+        self.playback_engine = "mpv"
+        self.engine_problem = ""
+        try:
+            self.media_player = MpvPlayerBackend(self.video_widget, self)
+        except Exception as exc:
+            from .qtbackend import QtMediaBackend
+
+            self.engine_problem = _MPV_IMPORT_ERR or _describe_dll_error(exc)
+            log.error("libmpv unavailable, using basic playback: %s", self.engine_problem, exc_info=True)
+            self.media_player = QtMediaBackend(self.video_widget, self, reason=self.engine_problem)
+            self.playback_engine = "basic"
+            QTimer.singleShot(1500, self._announce_basic_playback)
 
         # ---- audio visualizer overlay on audio_stage
         self._vis_path = ""
@@ -1376,6 +1451,15 @@ class VideoPlayer(FramelessMixin, PremiumMixin, PowerMixin, FeaturesMixin, Build
         self._update_float_bar_beat_state()
 
     # ------------------------------------------------------------ stream transport overrides
+    def _announce_basic_playback(self):
+        """libmpv could not start: say so once, quietly (status line + one toast), with the reason
+        in the tooltip. Playback itself already works."""
+        notice = "Basic playback mode: some formats and audio features are unavailable"
+        self.set_status(notice)
+        self.status_label.setToolTip("libmpv-2.dll could not be loaded: %s.\n"
+                                     "Reinstalling Luma Player restores full playback." % self.engine_problem)
+        self.toast("Basic playback mode (libmpv unavailable)")
+
     def _is_stream_active(self):
         mp = getattr(self, "media_player", None)
         return bool(

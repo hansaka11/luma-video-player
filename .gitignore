@@ -8,6 +8,7 @@ build/
 dist/
 Output/
 *.exe
+*.dll
 *.zip
 
 # Python cache & logs
@@ -21,5 +22,3 @@ __pycache__/
 .idea/
 .DS_Store
 Thumbs.db
-*.dll
-*.exe
