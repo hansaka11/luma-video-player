@@ -61,7 +61,7 @@ class ImmersiveMixin:
         self.cinema = not self.cinema
         if self.cinema:
             self._set_immersive(True)
-            self.toast("Interface hidden. Move the mouse to bring it back, press H to show it", "cinema")
+            self.toast("Interface hidden. Move the mouse to bring it back, press Ctrl+H to show it", "cinema")
         elif not self.isFullScreen():
             self._set_immersive(False)
             self.set_status(self.state_text())  # the "interface hidden" hint no longer applies

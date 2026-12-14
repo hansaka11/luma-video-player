@@ -573,6 +573,7 @@ class YouTubeResultCard(QWidget):
 
     playClicked = pyqtSignal(dict)
     queueClicked = pyqtSignal(dict)
+    saveClicked = pyqtSignal(dict, str)      # (item, "mp3" | "mp4")
 
     def __init__(self, item, accent_color="#FFB300", parent=None):
         super().__init__(parent)
@@ -641,7 +642,23 @@ class YouTubeResultCard(QWidget):
         self.queue_btn.setFixedSize(84, 26)
         self.queue_btn.clicked.connect(lambda: self.queueClicked.emit(self.item))
         btn_col.addWidget(self.queue_btn)
+
+        # offline save: one click, the download runs in the background (see downloads.py)
+        save_col = QVBoxLayout()
+        save_col.setSpacing(6)
+        save_col.setAlignment(Qt.AlignVCenter)
+        self.save_buttons = {}
+        for kind, label, tip in (("mp3", "♪ Save MP3", "Save the audio as MP3 to Music/Luma Downloads"),
+                                 ("mp4", "▣ Save MP4", "Save the video as MP4 to Videos/Luma Downloads")):
+            button = PillButton(label, "ghost", accent_color, radius=6.0, pad=8)
+            button.setFont(_ui_font(11, QFont.DemiBold))
+            button.setFixedSize(92, 26 if kind == "mp4" else 28)
+            button.setToolTip(tip)
+            button.clicked.connect(lambda _=False, k=kind: self.saveClicked.emit(self.item, k))
+            save_col.addWidget(button)
+            self.save_buttons[kind] = button
         layout.addLayout(btn_col)
+        layout.addLayout(save_col)
 
     # ------------------------------------------------------------ public
     def set_thumbnail(self, pixmap):
@@ -650,10 +667,20 @@ class YouTubeResultCard(QWidget):
         self._raw_pixmap = pixmap
         self.thumb.set_pixmap(pixmap)
 
+    def set_save_state(self, kind, text, done=False):
+        """Live progress on the save button ("42%"), its label back (or "Saved ✓") when done."""
+        button = self.save_buttons.get(kind)
+        if button is None:
+            return
+        button.setText(text)
+        button.setEnabled(done or text.endswith("✓") or text.startswith(("♪", "▣")))
+
     def set_accent(self, color):
         self.accent_color = QColor(color)
         self.play_btn.set_accent(color)
         self.queue_btn.set_accent(color)
+        for button in getattr(self, "save_buttons", {}).values():
+            button.set_accent(color)
         self.thumb.set_accent(color)
         self.update()
 
@@ -943,6 +970,7 @@ class YouTubeDialog(QDialog):
 
     # (url, title, quality_code, enqueue)
     streamRequested = pyqtSignal(str, str, str, bool)
+    saveRequested = pyqtSignal(str, str, str)     # (url, "mp3" | "mp4", title)
 
     THEMES = {
         "amber": QColor("#FFB300"),
@@ -977,6 +1005,7 @@ class YouTubeDialog(QDialog):
         self._thumb_items = []                 # the list the thumbnail loader indexes into
         self._thumb_cache = {}                 # item url -> QPixmap (survives re-filtering)
         self._card_for_url = {}
+        self._save_states = {}                 # url -> {"mp3": "42%", ...} (survives re-rendering)
         # quality follows the filter until the user picks one themselves
         self._auto_audio = False
         self._quality_before_auto = None
@@ -1416,6 +1445,10 @@ class YouTubeDialog(QDialog):
             card = YouTubeResultCard(item, accent_color=self.accent_color, parent=self)
             card.playClicked.connect(self._on_card_play)
             card.queueClicked.connect(self._on_card_queue)
+            card.saveClicked.connect(self._on_card_save)
+            state = self._save_states.get(item["url"], {})
+            for kind, text in state.items():
+                card.set_save_state(kind, text, done=text.endswith("✓"))
             cached = self._thumb_cache.get(item["url"])
             if cached is not None:
                 card.set_thumbnail(cached)
@@ -1490,6 +1523,16 @@ class YouTubeDialog(QDialog):
             item["url"], item.get("title", "YouTube Video"), self._selected_quality(), False
         )
         self.hide()
+
+    def _on_card_save(self, item, kind):
+        self.saveRequested.emit(item["url"], kind, item.get("title", ""))
+
+    def set_save_progress(self, url, kind, text, done=False):
+        """Called by the player while a save runs; also shown in the status line."""
+        self._save_states.setdefault(url, {})[kind] = text
+        card = self._card_for_url.get(url)
+        if card is not None:
+            card.set_save_state(kind, text, done=done)
 
     def _on_card_queue(self, item):
         self.streamRequested.emit(

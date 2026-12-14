@@ -133,6 +133,10 @@ def with_alpha(color, alpha):
     return c
 
 
+# the close button's hover fill: Windows' own crimson, the same in every theme
+WINDOW_CLOSE_RED = "#e81123"
+
+
 def is_light():
     """True for paper-like palettes (the Japanese theme): glass turns frosted milk instead of smoke."""
     return QColor(C["panel"]).lightnessF() > 0.55
@@ -200,6 +204,7 @@ QLabel#stage_sub { color: #a9a49a; font-size: 13px; }
 QLabel#stage_jp { color: #d9cfb8; font-family: @brandfont; font-size: 16px; }
 QLabel#stage_head { color: #8d887e; font-size: 11px; font-weight: 700; }
 
+QFrame#title_rule { background: @line; border: none; }
 QFrame#header {
     background: @panel; border: 1px solid @line; border-bottom: @headeredge; border-radius: @rpanel;
 }

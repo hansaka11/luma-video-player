@@ -768,6 +768,9 @@ class SeekBar(ValueSlider):
     every frame, and it is repainted only once it has travelled a visible fraction of a pixel:
     a two hour film moves about once every seven seconds, not sixty times a second."""
 
+    hoverAt = pyqtSignal(int, QPoint, str)   # (ms under the mouse, bubble anchor, chapter title)
+    hoverLeft = pyqtSignal()
+
     OPAQUE = True               # it repaints up to 60 times a second: do not drag the parents along
     COMET_TIP = True            # glowing radial comet tip at the leading edge of the timeline
     TICK = 600                  # ms: a report this close to the estimate is ordinary playback
@@ -784,6 +787,7 @@ class SeekBar(ValueSlider):
         self._pins = []              # scene bookmarks: [(ms, label), ...]
         self._hold_until = 0.0
         self.bubble = TimeBubble()
+        self.hover_text = ""            # the time under the mouse, as the bubble shows it
         self.sliderReleased.connect(self._released)
         self.sliderPressed.connect(self._hold)
         self._want = False           # the player says it is running
@@ -967,15 +971,21 @@ class SeekBar(ValueSlider):
             return
         pin = self.bookmark_near(event.x())
         if pin is not None:
-            # over a bookmark: the bubble shows its exact time and its name
-            self.bubble.present(self._fmt(pin[0]), self.mapToGlobal(QPoint(int(round(self._x_for(pin[0]))), 3)),
-                                "◆  " + pin[1])
-            return
-        value = self._x_to_value(event.x())
-        self.bubble.present(self._fmt(value), self.mapToGlobal(QPoint(event.x(), 3)), self.chapter_at(value))
+            # over a bookmark: its exact time and its name
+            value, anchor, caption = pin[0], self.mapToGlobal(QPoint(int(round(self._x_for(pin[0]))), 3)), "◆  " + pin[1]
+        else:
+            value = self._x_to_value(event.x())
+            anchor = self.mapToGlobal(QPoint(event.x(), 3))
+            caption = self.chapter_at(value)
+        self.hover_text = self._fmt(value)
+        # the window hears first and picks the bubble's look for this spot (a video frame card, or
+        # the compact pill for audio); then the one bubble is placed and shown with the time
+        self.hoverAt.emit(int(value), anchor, caption)
+        self.bubble.present(self.hover_text, anchor, caption)
 
     def _left_hook(self):
         self._dismiss_bubble()
+        self.hoverLeft.emit()
 
     def _dismiss_bubble(self):
         try:

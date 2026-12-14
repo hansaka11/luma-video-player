@@ -2,8 +2,8 @@
 from PyInstaller.utils.hooks import collect_all
 
 datas = [('luma', 'luma')]
-binaries = [('libmpv-2.dll', '.')]
-hiddenimports = ['PyQt5.QtWinExtras']
+binaries = []
+hiddenimports = ['PyQt5.QtWinExtras', 'PyQt5.QtNetwork', 'numpy']
 tmp_ret = collect_all('yt_dlp')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 

@@ -890,6 +890,30 @@ class PowerMixin:
         self.activateWindow()
         QTimer.singleShot(0, self.sync_overlays)
 
+    # ---- single instance: another launch handed its files over (luma/instance.py)
+    def open_from_instance(self, paths):
+        """Explorer double-click or `LumaPlayer.exe <file>` while Luma runs: the files come here
+        instead of opening a second player. They are added and the first one plays at once; then
+        the window comes to the front, out of the tray or the taskbar if it was hidden there."""
+        self.bring_to_front()
+        local = [p for p in paths if not p.lower().startswith(("http://", "https://"))]
+        links = [p for p in paths if p.lower().startswith(("http://", "https://"))]
+        if local:
+            self.open_paths(local, replace=False)
+        elif links:
+            self._on_youtube_stream_requested(links[0], "", self.yt_dialog._selected_quality(), False)
+
+    def bring_to_front(self):
+        if not self.isVisible():
+            self.show_from_tray()              # hidden in the tray: back in its old state
+            return
+        if self.isMinimized():
+            # restore what it was before (maximised stays maximised, unlike showNormal())
+            self.setWindowState((self.windowState() & ~Qt.WindowMinimized) | Qt.WindowActive)
+            self.show()
+        self.raise_()
+        self.activateWindow()
+
     def toggle_from_tray(self):
         if self.isVisible() and not self.isMinimized():
             if self.tray is not None:

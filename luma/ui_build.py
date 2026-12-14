@@ -7,6 +7,7 @@ from PyQt5.QtGui import QColor, QIcon, QPainter, QPixmap
 from PyQt5.QtWidgets import QAction, QApplication, QHBoxLayout, QFrame, QLabel, QSizePolicy, QStackedLayout, QVBoxLayout, QWidget
 
 from .config import SPEEDS
+from .frameless import WindowControlButton
 from .icons import make_icon
 from .keys import SHEET, SHEET_TIP
 from .layout import Collapsible
@@ -91,6 +92,7 @@ class BuildMixin:
         self.status_wrap = Collapsible(self.status_bar, 3, 0, root)
         self.outer.addWidget(self.status_wrap)
         self.setCentralWidget(root)
+        self.install_title_bar(self.header, self._title_passive)
 
         self.playlist_popup = self._build_playlist_popup()
         self.speed_popup = SpeedPopup(self, SPEEDS)
@@ -104,7 +106,7 @@ class BuildMixin:
         header.setObjectName("header")
         header.setFixedHeight(40)
         layout = QHBoxLayout(header)
-        layout.setContentsMargins(10, 0, 8, 0)
+        layout.setContentsMargins(10, 0, 6, 0)
         layout.setSpacing(8)
 
         self.logo = QLabel()
@@ -127,7 +129,7 @@ class BuildMixin:
         layout.addWidget(self.theme_switch)
 
         self.playlist_button = IconButton(
-            "playlist", "Show the playlist (L)", size=None, kind="pill", text="Playlist", trailing="chevron_down", icon_px=15)
+            "playlist", "Show the playlist (Ctrl+L)", size=None, kind="pill", text="Playlist", trailing="chevron_down", icon_px=15)
         self.playlist_button.setCheckable(True)
         self.playlist_button.setFixedHeight(26)
         self.playlist_button.clicked.connect(self.toggle_playlist)
@@ -146,6 +148,23 @@ class BuildMixin:
         self.open_button.setFixedHeight(26)
         self.open_button.clicked.connect(self.open_file)
         layout.addWidget(self.open_button)
+
+        # the window's own controls: this header is the title bar (see frameless.py)
+        self.title_rule = QFrame()
+        self.title_rule.setObjectName("title_rule")
+        self.title_rule.setFixedSize(1, 18)
+        layout.addSpacing(2)
+        layout.addWidget(self.title_rule)
+        controls = QHBoxLayout()
+        controls.setSpacing(2)
+        controls.setContentsMargins(0, 0, 0, 0)
+        self.min_button = WindowControlButton("min", "Minimize")
+        self.max_button = WindowControlButton("max", "Maximize")
+        self.close_button = WindowControlButton("close", "Close")
+        for button in (self.min_button, self.max_button, self.close_button):
+            controls.addWidget(button)
+        layout.addLayout(controls)
+        self._title_passive = [self.logo, brand, self.now_playing]
         return header
 
     def _build_stage(self):
@@ -238,7 +257,7 @@ class BuildMixin:
         self.loop_chip.setFixedHeight(26)
         self.loop_chip.clicked.connect(self.clear_ab_loop)
         self.loop_chip.hide()
-        self.speed_button = IconButton(None, "Playback speed ([ and ])", size=None, kind="pill", text="1×", trailing="chevron_up")
+        self.speed_button = IconButton(None, "Playback speed (< and >)", size=None, kind="pill", text="1×", trailing="chevron_up")
         self.speed_button.setFixedHeight(26)
         self.speed_button.setCheckable(True)
         self.speed_button.clicked.connect(self.toggle_speed_popup)
@@ -348,6 +367,7 @@ class BuildMixin:
         self.apply_theme(names[(names.index(self.theme_name) + 1) % len(names)])
 
     def refresh_theme(self):
+        self.sync_frame_theme()      # Windows 11 corners / border colour, window control buttons
         seal = bool(C.get("seal"))
         glyph = str(C.get("glyph", "") or "")
         self.logo.clear()

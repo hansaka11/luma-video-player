@@ -638,7 +638,7 @@ class SpeedPopup(AnimatedPopup):
             grid.addWidget(chip, i // per_row, i % per_row)
             self.chips.append(chip)
         layout.addLayout(grid)
-        hint = QLabel("[ and ] step through speeds  ·  Backspace resets")
+        hint = QLabel("< and > step through speeds  ·  Backspace resets")
         hint.setObjectName("hint")
         layout.addWidget(hint)
 
@@ -679,7 +679,8 @@ class ShortcutsSheet(AnimatedPopup):
         self.columns = columns
         self.tip = tip
         self.col_w, self.key_w = self.COL_W, self.KEY_W
-        self.card_size = QSize()
+        self.card_size = QSize()        # the card at full size (what it is laid out in)
+        self._scale = 1.0               # < 1 when the window is too small for the full card
         self._measure()
 
     def _measure(self):
@@ -695,11 +696,18 @@ class ShortcutsSheet(AnimatedPopup):
         self.card_size = QSize(self.PAD_X * 2 + self.col_w * count + self.GAP * (count - 1),
                                self.HEAD_H + body + self.FOOT_H)
 
+    MIN_SCALE = 0.62     # never smaller than this: still readable on a small laptop screen
+
     def open_centered(self, area):
-        """Open centred on the global rectangle `area`."""
+        """Open centred on the global rectangle `area`, scaled down evenly if the card would not
+        fit inside it (a small window or a 1366 x 768 screen): nothing is cut off or wrapped."""
         self._measure()  # the theme (and so the font) may have changed since the last time
-        top_left = QPoint(area.center().x() - self.card_size.width() // 2, area.center().y() - self.card_size.height() // 2)
-        self.open_at(top_left, self.card_size)
+        room_w, room_h = max(1, area.width() - 32), max(1, area.height() - 32)
+        self._scale = max(self.MIN_SCALE, min(1.0, room_w / float(self.card_size.width()),
+                                              room_h / float(self.card_size.height())))
+        size = QSize(int(round(self.card_size.width() * self._scale)), int(round(self.card_size.height() * self._scale)))
+        top_left = QPoint(area.center().x() - size.width() // 2, area.center().y() - size.height() // 2)
+        self.open_at(top_left, size)
 
     def mousePressEvent(self, event):
         self.close_animated()
@@ -714,7 +722,10 @@ class ShortcutsSheet(AnimatedPopup):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         p.setRenderHint(QPainter.TextAntialiasing)
-        card = QRectF(self.PAD, self.PAD, self.card_size.width(), self.card_size.height())
+        # laid out at full size; scaled as a whole when the card had to shrink to fit the window
+        p.translate(self.PAD, self.PAD)
+        p.scale(self._scale, self._scale)
+        card = QRectF(0, 0, self.card_size.width(), self.card_size.height())
         radius = rpx("rpanel") + 6
         glass_shadow(p, card, radius, 1.7)
         glass_pix = self._glass_layer(card.width(), card.height(), radius)
@@ -751,11 +762,14 @@ class ShortcutsSheet(AnimatedPopup):
             Qt.AlignVCenter | Qt.AlignLeft, self.tip,
         )
 
-    @staticmethod
-    def _key_widths(keys):
+    RANGE = "–"     # "0 – 9": the dash is drawn as plain text between two key caps, not as a key
+
+    @classmethod
+    def _key_widths(cls, keys):
         fm = QFontMetrics(ui_font(11, QFont.Bold))
         tokens = keys.split()
-        return tokens, [max(24, fm.horizontalAdvance(t) + 16) for t in tokens]
+        return tokens, [fm.horizontalAdvance(t) + 2 if t == cls.RANGE else max(24, fm.horizontalAdvance(t) + 16)
+                        for t in tokens]
 
     @classmethod
     def _keys_width(cls, keys):
@@ -769,6 +783,11 @@ class ShortcutsSheet(AnimatedPopup):
         p.setFont(ui_font(11, QFont.Bold))
         for token, width in zip(tokens, widths):
             cap = QRectF(x, y, width, 22)
+            if token == self.RANGE:
+                p.setPen(col("muted"))
+                p.drawText(cap, Qt.AlignCenter, token)
+                x += width + 6
+                continue
             p.setPen(QPen(col("border2"), 1))
             p.setBrush(col("raised"))
             p.drawRoundedRect(cap, min(6.0, rpx("rbtn")), min(6.0, rpx("rbtn")))

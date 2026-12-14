@@ -453,7 +453,8 @@ class PlaybackMixin:
         self.update_subtitle(position)
         if self._duration > 0:
             self.mini_progress.set_fraction(position / float(self._duration))
-        if self.loop_a is not None and self.loop_b is not None and position >= self.loop_b - 25:
+        if self.loop_a is not None and self.loop_b is not None and position >= self.loop_b - 25 \
+                and not getattr(self.media_player, "supports_ab_loop", False):
             self.media_player.setPosition(self.loop_a)
             self.position_slider.jump(self.loop_a)   # the fill glides back instead of snapping, stale reports are held off
 
@@ -641,14 +642,51 @@ class PlaybackMixin:
             return
         self._loop_changed()
 
+    def mark_loop_a(self):
+        """[ : Loop start (point A) at the current moment."""
+        if not self.media_player._active_file:
+            return
+        position = self.media_player.position()
+        self.loop_a = position
+        if self.loop_b is not None and self.loop_b - position < 500:
+            self.loop_b = None
+        self.toast("Loop A set  ·  %s" % format_time(position), "repeat")
+        self._loop_changed()
+
+    def mark_loop_b(self):
+        """] : Loop end (point B); playback loops between A and B from now on."""
+        if not self.media_player._active_file:
+            return
+        position = self.media_player.position()
+        if self.loop_a is None:
+            self.toast("Press [ to set Loop A first", "repeat")
+            return
+        if position - self.loop_a < 500:
+            self.toast("Pick a point a little later than A")
+            return
+        self.loop_b = position
+        self.toast("Loop A–B active  ·  %s – %s" % (format_time(self.loop_a), format_time(position)), "repeat")
+        self._loop_changed()
+        self.set_position(self.loop_a)
+
+    def clear_loop_key(self):
+        """\\ : clear the loop (says so even when there was none)."""
+        if self.loop_a is None:
+            self.toast("No loop to clear", "repeat")
+            return
+        self.clear_ab_loop()
+
     def clear_ab_loop(self, silent=False):
         had = self.loop_a is not None
         self.loop_a = self.loop_b = None
         self._loop_changed()
         if had and not silent:
-            self.toast("Loop cleared")
+            self.toast("Loop cleared", "repeat")
 
     def _loop_changed(self):
+        mp = self.media_player
+        if hasattr(mp, "setAbLoop"):
+            mp.setAbLoop(self.loop_a, self.loop_b)     # mpv loops without a gap
         self.position_slider.set_loop(self.loop_a, self.loop_b)
         active = self.loop_a is not None
         self.loop_chip.setText("A–B" if self.loop_b is not None else "A–")

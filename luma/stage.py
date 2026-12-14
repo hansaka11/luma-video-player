@@ -1,6 +1,7 @@
 """The stage: the video surface, audio visualizer, frame, and welcome screen."""
 
 import math
+import sys
 
 from PyQt5.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, pyqtSignal
 from PyQt5.QtGui import (
@@ -80,6 +81,16 @@ class VideoSurface(QWidget):
     def paintEngine(self):
         # libmpv renders directly into this native HWND; prevent Qt from painting over it
         return None
+
+    def nativeEvent(self, event_type, message):
+        # Windows: in the frameless window's resize band this native child steps aside, so the
+        # window can be resized even where the video reaches its edge (cinema mode)
+        if sys.platform.startswith("win") and bytes(event_type) == b"windows_generic_MSG":
+            from .frameless import video_surface_hit
+            answer = video_surface_hit(self, message)
+            if answer is not None:
+                return answer
+        return super().nativeEvent(event_type, message)
 
     def set_pan_enabled(self, on):
         on = bool(on)
@@ -976,6 +987,10 @@ class EmptyState(QWidget):
     open_files = pyqtSignal()
     open_folder = pyqtSignal()
     play_recent = pyqtSignal(str)
+    # the "Continue Watching & Recent" home hub (see home.py)
+    play_home = pyqtSignal(dict)
+    clear_home = pyqtSignal()
+    open_youtube = pyqtSignal()
 
     ART_W = 220
     MAX_RECENT = 3
@@ -1066,6 +1081,17 @@ class EmptyState(QWidget):
         root.addStretch(2)
         self.recent.hide()
 
+        # home hub: replaces the welcome while there is something to continue
+        from .home import HomeHub
+        self.hub = HomeHub(self)
+        self.hub.hide()
+        self.hub.open_item.connect(self.play_home)
+        self.hub.clear_history.connect(self.clear_home)
+        self.hub.open_media.connect(self.open_files)
+        self.hub.open_youtube.connect(self.open_youtube)
+        self._home = False
+        self._root_layout = root
+
         self._ticker = Ticker(self._tick, fps=30)
         Motion.watch(self._motion_changed)
 
@@ -1075,6 +1101,27 @@ class EmptyState(QWidget):
         self.jp.setVisible(self.seal)
         self._halo_key = None
         self.update()
+
+    def set_home(self, items, thumbs=None):
+        """Show the home hub (items) or the plain welcome (no items)."""
+        home = bool(items)
+        if home:
+            self.hub.set_items(items, thumbs)
+        if home == self._home:
+            return
+        self._home = home
+        self.art.setVisible(not home)
+        self.body.setVisible(not home)
+        self.hub.setVisible(home)
+        if home:
+            self._ticker.stop()             # the breathing emblem is gone: nothing ticks
+            self.hub.setGeometry(self.rect())
+        elif self.isVisible() and Motion.enabled:
+            self._ticker.start()
+        self.update()
+
+    def home_mode(self):
+        return self._home
 
     def set_drag(self, on):
         self.drag.spring(1.0 if on else 0.0, 0.32, 0.82)
@@ -1110,11 +1157,13 @@ class EmptyState(QWidget):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._fit()
+        if self._home:
+            self.hub.setGeometry(self.rect())
 
     # -- life cycle: tick only while this screen is really on show
     def showEvent(self, event):
         super().showEvent(event)
-        if Motion.enabled:
+        if Motion.enabled and not self._home:
             self._begin_intro()
             self._ticker.start()
 
@@ -1159,7 +1208,7 @@ class EmptyState(QWidget):
         self._refresh_art()
 
     def _tick(self, now, _dt):
-        if not (self.isVisible() and Motion.enabled):
+        if not (self.isVisible() and Motion.enabled) or self._home:
             return False
         self._tick_time = now
         window = self.window()
@@ -1204,6 +1253,8 @@ class EmptyState(QWidget):
         return self._halo
 
     def paintEvent(self, event):
+        if self._home:
+            return       # the hub paints its own cards over the stage
         c = QPointF(self.art.geometry().center())
         dirty = event.rect()
         if not dirty.intersects(self._area(self.HALO_R + 2)):

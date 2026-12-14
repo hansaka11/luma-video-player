@@ -4,6 +4,7 @@ import locale
 import math
 import os
 import queue
+import subprocess
 import sys
 import threading
 
@@ -33,15 +34,27 @@ from .overlay import FloatingBar, FxOverlay, MiniProgress
 from .playback import PlaybackMixin
 from .stage import VideoSurface
 from .features import FeaturesMixin
+from .frameless import FramelessMixin
 from .power import PowerMixin
+from .premium import PremiumMixin
 from .store import Library
 from .streams import chapters_from_info, chapters_from_mpv, is_real_title, is_stream_url, looks_like_url_junk, stream_titles
 from .subtitles import pick_caption_track
 from .subs_mixin import UNSET, SubtitleMixin
 from .theme import THEMES
 from .ui_build import BuildMixin
-from .updater import UpdateCheckWorker, UpdateDetailsDialog, UpdateNotificationBanner
+from .updater import (
+    UpdateCheckWorker,
+    UpdateDetailsDialog,
+    UpdateDownloadWorker,
+    UpdateNotificationBanner,
+    installer_path,
+    is_frozen,
+    launch_installer,
+)
 from .util import AUDIO_EXTS, keep_awake
+from .audiotap import AudioBandSource, LoopbackCapture, MpvBandTap, tap_filter
+from .framegrab import storyboard_from_info
 from .visualizer import AudioVisualizerWidget
 from .youtube import YouTubeDialog, find_ytdlp_executable
 
@@ -125,6 +138,8 @@ class MpvPlayerBackend(QObject):
     screenshotTaken = pyqtSignal(str, bool)      # (path, saved)
     _streamInfo = pyqtSignal(int, dict)          # resolver thread -> GUI thread
     _mpvChapters = pyqtSignal(list)              # mpv thread -> GUI thread
+    audioBands = pyqtSignal(list, float)         # live band levels for the visualizer (tap thread -> GUI)
+    tapStatus = pyqtSignal(str)                  # "live" | "off" | "failed"
 
     def __init__(self, video_widget, parent=None):
         super().__init__(parent)
@@ -194,6 +209,12 @@ class MpvPlayerBackend(QObject):
         self._cmd_queue = queue.Queue()
         self._zoom_lock = threading.Lock()
         self._zoom_pending = None
+        # the audio filter list is shared: the equalizer's chain, then the visualizer's band tap
+        self._eq_af = ""
+        self._tap_on = False
+        self._tap_perchannel = True
+        self._tap_broken = False
+        self._tap = MpvBandTap(self.mpv, self.audioBands.emit)
         self._cmd_thread = threading.Thread(
             target=self._command_worker, name="luma-mpv-cmd", daemon=True
         )
@@ -292,6 +313,9 @@ class MpvPlayerBackend(QObject):
                 elif op == "prop":
                     _, prop_name, prop_val = cmd
                     setattr(self.mpv, prop_name, prop_val)
+
+                elif op == "af_apply":
+                    self._apply_af_chain()
 
                 elif op == "aspect":
                     _, keep, override = cmd
@@ -595,6 +619,8 @@ class MpvPlayerBackend(QObject):
         self._stream_gen += 1
         gen = self._stream_gen
         self._pending_audio_url = ""
+        self._stream_video_url = ""     # what mpv really opens for a URL (seek previews read it too)
+        self._stream_ua = ""
         self._path = path
         self._active_file = True
         self._stopped = False
@@ -669,6 +695,9 @@ class MpvPlayerBackend(QObject):
                     "chapters": chapters_from_info(info),
                     "caption": pick_caption_track(info),
                     "title": title,
+                    # sprite sheets for the seek bar's preview (no video is fetched for them)
+                    "storyboard": storyboard_from_info(info),
+                    "thumbnail": str((info or {}).get("thumbnail") or ""),
                 })
                 headers = (info or {}).get("http_headers") or {}
                 ua = str(headers.get("User-Agent") or "")
@@ -705,6 +734,8 @@ class MpvPlayerBackend(QObject):
             self._media_title = title
         title = self._media_title or stream_titles().title_for(self._path)
         self._pending_audio_url = audio_url or ""
+        self._stream_video_url = video_url or ""
+        self._stream_ua = user_agent or ""
         self._enqueue_cmd(("load", video_url, gen, user_agent, title))
 
     def _on_stream_failed(self, gen, fallback_url):
@@ -882,7 +913,42 @@ class MpvPlayerBackend(QObject):
         self._enqueue_cmd(("prop", "speed", float(rate)))
 
     def setAudioFilter(self, af_string):
-        self._enqueue_cmd(("prop", "af", af_string or ""))
+        """The equalizer's filter chain (the visualizer tap, when on, stays after it)."""
+        self._eq_af = af_string or ""
+        self._enqueue_cmd(("af_apply",))
+
+    def setVisualizerTap(self, on):
+        """Measure the playing audio in frequency bands for the visualizer (audioBands signal)."""
+        on = bool(on)
+        if on == self._tap_on:
+            return
+        self._tap_on = on
+        if not on:
+            self._tap.set_active(False)
+        self._enqueue_cmd(("af_apply",))
+
+    def tapLead(self):
+        return self._tap.lead
+
+    supports_ab_loop = True     # mpv loops A-B itself, without a gap
+
+    def setAbLoop(self, a_ms, b_ms):
+        """Seamless A-B loop (mpv's ab-loop-a/b); None clears. Only set when both points exist."""
+        if a_ms is None or b_ms is None:
+            self._enqueue_cmd(("prop", "ab_loop_a", "no"))
+            self._enqueue_cmd(("prop", "ab_loop_b", "no"))
+        else:
+            self._enqueue_cmd(("prop", "ab_loop_a", max(0.0, a_ms / 1000.0)))
+            self._enqueue_cmd(("prop", "ab_loop_b", max(0.0, b_ms / 1000.0)))
+
+    def setSubDelay(self, ms):
+        """mpv's own subtitle delay (embedded tracks it draws itself), in ms."""
+        self._enqueue_cmd(("prop", "sub_delay", float(ms) / 1000.0))
+
+    def setToneMapping(self, on):
+        """HDR -> SDR: BT.2390 tone mapping with per-scene peak detection, or mpv's defaults."""
+        self._enqueue_cmd(("prop", "tone_mapping", "bt.2390" if on else "auto"))
+        self._enqueue_cmd(("prop", "hdr_compute_peak", "auto"))
 
     def errorString(self):
         return self._error_string
@@ -902,6 +968,38 @@ class MpvPlayerBackend(QObject):
             if not video_tracks:
                 return True
         return False
+
+    def hasPreviewVideo(self):
+        """True only when the media has a real picture worth previewing on the seek bar.
+
+        False for audio files (by extension), YouTube "Audio Only (Music)" (vid=no), files whose
+        tracks turn out to hold no video (cover art does not count), a video track mpv has
+        switched off, and a video track that reports a 0x0 picture."""
+        if not self._active_file or self._stopping:
+            return False
+        if self.isAudioOnly():                  # extension, forced audio mode, no video track
+            return False
+        if self._yt_quality == "audio" and self._path.lower().startswith(("http://", "https://")):
+            return False
+        video = [t for t in (self._tracks or [])
+                 if isinstance(t, dict) and t.get("type") == "video" and not t.get("albumart") and not t.get("image")]
+        if self._tracks and not video:
+            return False                        # only cover art / still images
+        loaded = self._status in (self.LoadedMedia, self.BufferedMedia)
+        if video and loaded and any("selected" in t for t in video):
+            chosen = [t for t in video if t.get("selected")]
+            if not chosen:
+                return False                    # vid == "no"
+            w, h = chosen[0].get("demux-w"), chosen[0].get("demux-h")
+            if w is not None and h is not None and int(w or 0) <= 0 and int(h or 0) <= 0:
+                return False                    # a 0x0 "video"
+        return True
+
+    def previewStreamUrl(self):
+        """(resolved media URL, user agent) of the playing stream, or ("", "")."""
+        if not self._active_file or not self._path.lower().startswith(("http://", "https://")):
+            return "", ""
+        return getattr(self, "_stream_video_url", "") or "", getattr(self, "_stream_ua", "") or ""
 
     def isVideoAvailable(self):
         if not self._active_file or self.isAudioOnly():
@@ -929,9 +1027,44 @@ class MpvPlayerBackend(QObject):
             parts.append(self._channels)
         return "   ·   ".join(parts)
 
+    def _apply_af_chain(self):
+        """Runs on the command thread. If the tap's filter cannot be built by this libmpv /
+        FFmpeg, a simpler variant is tried, and if that fails too the equalizer alone is kept
+        (and the window is told, so it can use the loopback fallback)."""
+        eq = self._eq_af
+        if not (self._tap_on and not self._tap_broken):
+            try:
+                self.mpv.af = eq
+            except Exception:
+                pass
+            self.tapStatus.emit("failed" if (self._tap_on and self._tap_broken) else "off")
+            return
+        variants = [self._tap_perchannel] + ([False] if self._tap_perchannel else [])
+        for perchannel in variants:
+            chain = ",".join(x for x in (eq, tap_filter(perchannel=perchannel)) if x)
+            try:
+                self.mpv.af = chain
+            except Exception:
+                continue
+            self._tap_perchannel = perchannel
+            self._tap.set_active(True)
+            self.tapStatus.emit("live")
+            return
+        self._tap_broken = True
+        self._tap.set_active(False)
+        try:
+            self.mpv.af = eq
+        except Exception:
+            pass
+        self.tapStatus.emit("failed")
+
     def shutdown(self):
         self._shutting_down = True
         self._stream_gen += 1
+        try:
+            self._tap.stop()
+        except Exception:
+            pass
         try:
             self._cmd_queue.put(None)
         except Exception:
@@ -942,7 +1075,7 @@ class MpvPlayerBackend(QObject):
             pass
 
 
-class VideoPlayer(PowerMixin, FeaturesMixin, BuildMixin, PlaybackMixin, SubtitleMixin, ImmersiveMixin, QMainWindow):
+class VideoPlayer(FramelessMixin, PremiumMixin, PowerMixin, FeaturesMixin, BuildMixin, PlaybackMixin, SubtitleMixin, ImmersiveMixin, QMainWindow):
     _applied_af = None        # the audio filter chain mpv currently has
     _eq_announced = None      # (enabled, preset) the last equalizer toast spoke about
 
@@ -1017,6 +1150,13 @@ class VideoPlayer(PowerMixin, FeaturesMixin, BuildMixin, PlaybackMixin, Subtitle
         self.visualizer.setGeometry(self.audio_stage.rect())
         self.visualizer.hide()
         self.audio_stage.installEventFilter(self)
+        # ---- live audio for the visualizer: mpv's own band tap, or the Windows loopback
+        self._vis_source = ""
+        self._loopback = None
+        self._loopback_bridge = AudioBandSource(self)
+        self._loopback_bridge.bands.connect(self._on_loopback_bands)
+        self.media_player.audioBands.connect(self._on_tap_bands)
+        self.media_player.tapStatus.connect(self._on_tap_status)
         if hasattr(self, "empty_state"):
             self.empty_state.installEventFilter(self)
 
@@ -1043,8 +1183,16 @@ class VideoPlayer(PowerMixin, FeaturesMixin, BuildMixin, PlaybackMixin, Subtitle
         self._latest_update_info = None
         self._update_worker = None
         self.update_banner = UpdateNotificationBanner(self.centralWidget())
+        self._download_worker = None
+        self._update_installer = ""      # a downloaded, verified installer waiting to run
+        self._install_on_exit = False
+        self._update_launched = False
         self.update_banner.detailsClicked.connect(self._open_update_details)
         self.update_banner.downloadClicked.connect(self._download_latest_update)
+        self.update_banner.cancelClicked.connect(self._cancel_update_download)
+        self.update_banner.restartClicked.connect(self.restart_and_install)
+        self.update_banner.installOnExitClicked.connect(self._choose_install_on_exit)
+        self.update_banner.revealClicked.connect(self._reveal_installer)
         self._mount_update_banner()
         self._update_shortcut = QShortcut(QKeySequence("Ctrl+U"), self)
         self._update_shortcut.activated.connect(lambda: self.check_for_updates(manual=True))
@@ -1597,6 +1745,7 @@ class VideoPlayer(PowerMixin, FeaturesMixin, BuildMixin, PlaybackMixin, Subtitle
             self._latest_update_info, APP_VERSION, accent_color=accent, parent=self
         )
         dlg.skipVersionRequested.connect(self._on_skip_version)
+        dlg.updateRequested.connect(self._download_latest_update)
         dlg.exec_()
 
     def _on_skip_version(self, ver):
@@ -1605,11 +1754,103 @@ class VideoPlayer(PowerMixin, FeaturesMixin, BuildMixin, PlaybackMixin, Subtitle
         self.toast(f"Skipped update v{ver}")
 
     def _download_latest_update(self):
-        if not self._latest_update_info:
+        """Update Now: download the installer inside the player (never a web browser)."""
+        info = self._latest_update_info
+        if not info:
             return
-        url = self._latest_update_info.get("download_url") or self._latest_update_info.get("release_url")
-        if url:
-            QDesktopServices.openUrl(QUrl(url))
+        if self._download_worker is not None:
+            return                                   # already on its way
+        if self._update_installer:
+            self._on_update_downloaded(self._update_installer)
+            return
+        url = info.get("installer_url") or ""
+        if not url:
+            self.toast("This release has no Windows installer attached yet")
+            self.set_status("Update v%s: the release has no .exe installer to download." % info.get("version", ""))
+            return
+        size = int(info.get("installer_size") or 0)
+        dest = installer_path(info.get("installer_name") or os.path.basename(url.split("?")[0]))
+        worker = UpdateDownloadWorker(url, size, dest, parent=self)
+        worker.progress.connect(self.update_banner.set_progress)
+        worker.finished.connect(self._on_update_downloaded)
+        worker.failed.connect(self._on_update_download_failed)
+        self._download_worker = worker
+        self.update_banner.show_downloading(0, size)
+        worker.start()
+
+    def _cancel_update_download(self):
+        worker, self._download_worker = self._download_worker, None
+        if worker is not None:
+            worker.cancel()
+        if self._latest_update_info:
+            self.update_banner.show_update(self._latest_update_info, APP_VERSION)
+        self.toast("Update download cancelled")
+
+    def _on_update_downloaded(self, path):
+        self._download_worker = None
+        self._update_installer = path
+        version = (self._latest_update_info or {}).get("version", "")
+        self.update_banner.show_ready(version, can_install=is_frozen(), path=path)
+        if is_frozen():
+            self.toast("Update v%s is ready to install" % version)
+        else:
+            self.set_status("Update downloaded to %s (running from source: not installed automatically)" % path)
+        QTimer.singleShot(50, self.sync_overlays)
+
+    def _on_update_download_failed(self, error):
+        self._download_worker = None
+        if self._latest_update_info:
+            self.update_banner.show_update(self._latest_update_info, APP_VERSION)
+        self.toast("Update download failed")
+        self.set_status("Update download failed: %s" % error[:160])
+
+    def _choose_install_on_exit(self):
+        self._install_on_exit = True
+        version = (self._latest_update_info or {}).get("version", "")
+        self.update_banner.show_scheduled(version)
+        self.toast("Update v%s will install when you close Luma Player" % version)
+
+    def _reveal_installer(self):
+        path = self._update_installer
+        if not path or not os.path.exists(path):
+            return
+        if sys.platform.startswith("win"):
+            subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
+        else:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(path)))
+
+    def _start_update_helper(self):
+        """Hand the installer to %TEMP%\\luma_updater.bat (it waits for this process to end)."""
+        if self._update_launched or not self._update_installer:
+            return self._update_launched
+        if not is_frozen():
+            self.set_status("Running from source (python player.py): run the downloaded installer yourself: %s"
+                            % self._update_installer)
+            return False
+        if not os.path.exists(self._update_installer):
+            self.toast("The downloaded update is gone; download it again")
+            self._update_installer = ""
+            return False
+        try:
+            launch_installer(self._update_installer)
+        except Exception as exc:
+            self.toast("Could not start the installer")
+            self.set_status("Update: %s" % exc)
+            return False
+        self._update_launched = True
+        return True
+
+    def restart_and_install(self):
+        """Restart & Install Now: start the helper, then close (saving everything) and quit."""
+        if not is_frozen():
+            self.toast("Running from source: run the downloaded installer yourself")
+            self._start_update_helper()   # (only writes the status notice)
+            self._reveal_installer()
+            return
+        if not self._start_update_helper():
+            return
+        self.close()
+        QTimer.singleShot(0, QApplication.quit)
 
     # ------------------------------------------------------------ toolbar buttons & equalizer
     def _inject_toolbar_buttons(self):
@@ -1715,6 +1956,7 @@ class VideoPlayer(PowerMixin, FeaturesMixin, BuildMixin, PlaybackMixin, Subtitle
         has_active = bool(mp is not None and mp._active_file and mp._path)
         is_audio = bool(has_active and mp.isAudioOnly())
 
+        self._set_visualizer_live(is_audio)
         if is_audio:
             if hasattr(self, "empty_state"):
                 self.empty_state.hide()
@@ -1770,6 +2012,54 @@ class VideoPlayer(PowerMixin, FeaturesMixin, BuildMixin, PlaybackMixin, Subtitle
     def sync_overlays(self):
         super().sync_overlays()
         self._ensure_visualizer_visible()
+
+    # -- live audio feeding the visualizer
+    def _set_visualizer_live(self, on):
+        """Audio-only media on screen: measure what plays. (The tap downmixes to stereo while it
+        is on, so it is only switched on for music, never for a film's surround track.)"""
+        mp = self.media_player
+        mp.setVisualizerTap(on)
+        if not on:
+            self._stop_loopback()
+        elif mp._tap_broken:
+            self._start_loopback()
+
+    def _on_tap_status(self, status):
+        if status == "live":
+            self._stop_loopback()
+            self._vis_source = "mpv"
+            self.visualizer.set_audio_source("mpv", self.media_player.tapLead())
+        elif status == "failed":
+            self._start_loopback()
+        elif self._loopback is None:
+            self._vis_source = ""
+            self.visualizer.set_audio_source("", 0.0)
+
+    def _on_tap_bands(self, levels, stamp):
+        if self._vis_source == "mpv":
+            self.visualizer.feed_audio(levels, stamp)
+
+    def _start_loopback(self):
+        if self._loopback is not None or not LoopbackCapture.available():
+            if self._loopback is None:
+                self._vis_source = ""
+                self.visualizer.set_audio_source("", 0.0)
+            return
+        self._loopback = LoopbackCapture(self._loopback_bridge.push)
+        self._loopback.start()
+        self._vis_source = "loopback"
+        self.visualizer.set_audio_source("loopback", 0.0)
+
+    def _stop_loopback(self):
+        if self._loopback is not None:
+            self._loopback.stop()
+            self._loopback = None
+            if self._vis_source == "loopback":
+                self._vis_source = ""
+
+    def _on_loopback_bands(self, levels, stamp):
+        if self._vis_source == "loopback":
+            self.visualizer.feed_audio(levels, stamp)
 
     def _sync_visualizer_media(self, *_args):
         if not hasattr(self, "visualizer"):
@@ -1930,6 +2220,9 @@ class VideoPlayer(PowerMixin, FeaturesMixin, BuildMixin, PlaybackMixin, Subtitle
             self.eq_dialog.close()
         if hasattr(self, "visualizer"):
             self.visualizer.shutdown()
+        self._stop_loopback()
+        if self._install_on_exit and not self._update_launched:
+            self._start_update_helper()      # installs as soon as this process has exited
         self._stop_background_workers()
         if self.fx is not None:
             self.fx.clear()
@@ -1939,12 +2232,13 @@ class VideoPlayer(PowerMixin, FeaturesMixin, BuildMixin, PlaybackMixin, Subtitle
         super().closeEvent(event)
 
     def _stop_background_workers(self):
-        worker = getattr(self, "_update_worker", None)
-        if worker is not None:
-            try:
-                worker.cancel()
-            except Exception:
-                pass
+        for name in ("_update_worker", "_download_worker"):
+            worker = getattr(self, name, None)
+            if worker is not None:
+                try:
+                    worker.cancel()
+                except Exception:
+                    pass
         dialog = getattr(self, "yt_dialog", None)
         if dialog is not None and hasattr(dialog, "shutdown"):
             try:
@@ -1954,20 +2248,10 @@ class VideoPlayer(PowerMixin, FeaturesMixin, BuildMixin, PlaybackMixin, Subtitle
 
 
 def main(argv=None):
-    argv = list(sys.argv if argv is None else argv)
-    # libmpv needs one native child window (the video surface). Without this flag Qt would turn
-    # that surface's siblings native as well, creating extra HWNDs during start-up.
-    QApplication.setAttribute(Qt.AA_DontCreateNativeWidgetSiblings, True)
-    QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
-    QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
-    try:
-        QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
-    except (AttributeError, TypeError):
-        pass
-    app = QApplication(argv)
-    app.setApplicationName(APP_NAME)
-    app.setOrganizationName(ORG_NAME)
-    app.setStyle("Fusion")
+    """Start the player in this process (no single-instance check: player.py does that)."""
+    from .instance import create_application
+
+    app, argv = create_application(sys.argv if argv is None else argv)
     app.setWindowIcon(make_app_icon())
     player = VideoPlayer()
     player.show()

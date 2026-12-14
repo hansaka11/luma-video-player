@@ -10,7 +10,8 @@ has to sit on top of the picture is its own see-through top-level window:
                             pills, the fade-in from black, the full screen title
   FadeWindow              - a picture that never changes (the dim behind a sheet, the old theme during a
                             cross-fade) and fades by window opacity, so the desktop compositor does the work
-  TimeBubble              - the time that glides along with the mouse over the seek bar
+  TimeBubble              - the time under the mouse over the seek bar; for video the same window
+                            becomes the frame preview card (opaque, masked: no MPO bleed-through)
   MiniProgress            - a hairline progress strip along the bottom edge in full screen
 """
 
@@ -31,6 +32,7 @@ from PyQt5.QtGui import (
     QPen,
     QPixmap,
     QRadialGradient,
+    QRegion,
     QTextDocument,
     QTextOption,
 )
@@ -711,15 +713,48 @@ class FloatingBar(QWidget):
 
 # ---------------------------------------------------------------- time bubble over the seek bar
 class TimeBubble(QWidget):
-    """The time under the mouse. The pill trails the pointer on a spring while a small caret
-    stays pinned to the exact spot, so it feels attached but never jittery.
+    """The time under the mouse over the seek bar and, for video, the frame at that time.
 
-    In full screen / cinema mode it is drawn as a Liquid Glass pill."""
+    ONE floating window with two looks, so there is never a second window to stack and never a
+    second timestamp:
+
+      pill  the compact time pill. It trails the pointer on a spring while a small caret stays
+            pinned to the exact spot. Liquid Glass in full screen / cinema mode, the theme's
+            panel otherwise. Audio-only media (and video while no frame can be made) only ever
+            gets this look.
+      card  set_frame(image): the frame, then the chapter and the time under it, with the same
+            caret below. clear_frame() goes back to the pill.
+
+    Windows 11 + libmpv: the video can be on a hardware overlay plane (MPO) that shows through
+    every pixel of a translucent floating window whose alpha is below 255 on the live display,
+    while screenshots (composed by DWM) look right. So the card has no translucent pixel at
+    all: its body is painted 100% opaque (QColor(14, 16, 24, 255)) without antialiasing, its
+    rounded shape comes from setMask(), the frame is drawn at full opacity, and it appears
+    at window opacity 1.0 instead of fading in. Every new frame repaints at once (update() +
+    repaint()) and raises the window."""
 
     PAD = 10
     HEIGHT = 26
     CARET = 5
     ANCHOR_DY = 3   # SeekBar anchors the bubble this many px below its own top edge
+    CAPTION_MAX = 260   # px: a long chapter title is elided
+
+    # the card
+    IMG_W, IMG_H = 160, 90      # frames are extracted 160 px wide: drawn 1:1
+    INSET = 6                   # picture inset inside the card
+    STRIP = 24                  # chapter / time strip under the picture
+    CARD_RADIUS = 10
+    CARD_BG = QColor(14, 16, 24, 255)
+    PIC_BG = QColor(12, 14, 20, 255)
+    CARD_TEXT = QColor(242, 244, 250)
+    CARD_MUTED = QColor(166, 172, 188)
+    SHEEN_S = 1.15              # seconds for the placeholder sheen to cross the frame
+
+    @classmethod
+    def pill_bottom_for(cls, anchor_y):
+        """Global y of the pill's bottom edge (where its caret starts) for a bubble anchored at
+        global y `anchor_y`. The card's body ends at the same line."""
+        return anchor_y + 2 - cls.PAD - cls.CARET
 
     @classmethod
     def pill_top_for(cls, slider_top):
@@ -729,68 +764,196 @@ class TimeBubble(QWidget):
         window_top = anchor - (cls.HEIGHT + cls.CARET + 2 * cls.PAD) + 2
         return window_top + cls.PAD - 6
 
-    CAPTION_MAX = 260   # px: a long chapter title is elided
-
     def __init__(self):
         super().__init__(None, TIP_FLAGS)
         _ghost(self)
         self._text = ""
-        self._caption = ""   # the chapter under the pointer (shown before the time)
+        self._caption = ""   # the chapter under the pointer (pill: shown before the time)
+        self._caption_src = ""
         self._want = False
         self._anchor = QPoint()
         self._area = QRect()
         self._alpha = Glide(0.0, self)
         self._alpha.changed.connect(self._fade)
-        self._cx = Glide(0.0, self)      # where the pill is centred (screen x)
-        self._rise = Glide(0.0, self)    # 0..1, slides up a few pixels as it appears
+        self._cx = Glide(0.0, self)      # where the window is centred (screen x)
+        self._rise = Glide(0.0, self)    # 0..1, the pill slides up a few pixels as it appears
         self._cx.changed.connect(self._place)
         self._rise.changed.connect(self._place)
+        # card state
+        self._card = False
+        self._image = None               # QPixmap of the frame, or None
+        self._loading = False            # card without a frame yet: the placeholder
+        self._sheen = 0.0
+        self._sheen_ticker = Ticker(self._tick_sheen, fps=30)
+        self._mask_key = None
 
+    # ------------------------------------------------------------ public
     def present(self, text, anchor, caption=""):
-        """Show `text` centred above the global point `anchor`, with an optional `caption` (the
-        chapter's title) before it."""
+        """Show `text` (and an optional `caption`: the chapter's title) for the global point
+        `anchor`, in the current look (pill, or card after set_frame)."""
         self._text = text
-        font = ui_font(12, QFont.Bold)
-        # sized for the digits of this format, so the pill does not breathe as the numbers change
-        width = QFontMetrics(font).horizontalAdvance("0" * len(text)) + 24
-        caption = str(caption or "")
-        if caption:
-            fm = QFontMetrics(ui_font(12, QFont.DemiBold))
-            caption = fm.elidedText(caption, Qt.ElideRight, self.CAPTION_MAX)
-            width += fm.horizontalAdvance(caption) + 14
-        self._caption = caption
-        size = QSize(int(width + 2 * self.PAD), self.HEIGHT + self.CARET + 2 * self.PAD)
-        if self.size() != size:
-            self.setFixedSize(size)
+        self._caption_src = str(caption or "")
+        self._anchor = QPoint(anchor)
         screen = QApplication.screenAt(anchor) or QApplication.primaryScreen()
         self._area = screen.geometry()
-        self._anchor = QPoint(anchor)
-        half = self.width() / 2.0
-        lo = self._area.left() - self.PAD + 4 + half
-        hi = self._area.right() + self.PAD - 4 - half
-        target = max(lo, min(float(anchor.x()), hi))
+        self._fit()
+        target = self._target_x()
         self._want = True
         if not self.isVisible():
             self._cx.set(target)
-            self._rise.set(0.0)
-            self._alpha.set(0.0)
+            self._rise.set(1.0 if self._card else 0.0)
+            if self._card:                  # opaque at once: no translucent frames over the video
+                self._alpha.set(1.0)
+                self.setWindowOpacity(1.0)
+            else:
+                self._alpha.set(0.0)
+                self.setWindowOpacity(0.0)
             self._place()
-            self.setWindowOpacity(0.0)
             self.show()
-            self._rise.spring(1.0, 0.26, 0.78)
+            if not self._card:
+                self._rise.spring(1.0, 0.26, 0.78)
         else:
             self._cx.spring(target, *Spring.FOLLOW)
         self._alpha.to(1.0, Motion.FAST)
         self.update()
+
+    def set_frame(self, image, loading=False):
+        """Card look with `image` (QPixmap or QImage). image None + loading=True: the card with a
+        placeholder while the first frame is extracted. image None + loading False: the pill."""
+        pixmap = self._as_pixmap(image)
+        if pixmap is None and not loading:
+            self.clear_frame()
+            return
+        changed = (not self._card) or pixmap is not self._image or (pixmap is None) != self._loading
+        self._card = True
+        self._image = pixmap
+        self._loading = pixmap is None
+        if self._loading:
+            self._sheen_ticker.start()
+        else:
+            self._sheen_ticker.stop()
+        if changed and self.isVisible():
+            self._fit()
+            self._cx.set(self._target_x())
+            self._place()
+            if self._want:
+                self._alpha.set(1.0)
+                self.setWindowOpacity(1.0)
+            self.raise_()
+            self.update()
+            self.repaint()                  # on screen now, not at the next mouse move
+
+    def clear_frame(self):
+        """Back to the compact pill (audio only, no frame possible)."""
+        if not self._card:
+            return
+        self._card = False
+        self._image = None
+        self._loading = False
+        self._sheen_ticker.stop()
+        if self.isVisible():
+            self._fit()
+            self._cx.set(self._target_x())
+            self._place()
+            self.update()
 
     def dismiss(self):
         self._want = False
         if self.isVisible():
             self._alpha.to(0.0, Motion.FAST)
 
+    # state (window logic, tests)
+    def card_mode(self):
+        return self._card
+
+    def frame(self):
+        return self._image
+
+    def loading(self):
+        return self._card and self._loading
+
+    def showing(self):
+        return self._want and self.isVisible()
+
+    def time_text(self):
+        return self._text
+
+    def caption(self):
+        return self._caption_src
+
+    # ------------------------------------------------------------ geometry
+    @staticmethod
+    def _as_pixmap(image):
+        if image is None or image.isNull():
+            return None
+        if isinstance(image, QPixmap):
+            return image
+        # a QImage (storyboard tile, libmpv grab): premultiplied ARGB, then a pixmap, drawn at 1.0
+        return QPixmap.fromImage(image.convertToFormat(QImage.Format_ARGB32_Premultiplied))
+
+    def _card_size(self):
+        return QSize(self.IMG_W + 2 * self.INSET, self.INSET + self.IMG_H + self.STRIP + self.CARET)
+
+    def _fit(self):
+        """Size for the current look (the pill is sized for this format's digits, so it does not
+        breathe as the numbers change); the card's shape mask follows."""
+        if self._card:
+            size = self._card_size()
+            self._caption = self._caption_src
+        else:
+            font = ui_font(12, QFont.Bold)
+            width = QFontMetrics(font).horizontalAdvance("0" * len(self._text)) + 24
+            caption = self._caption_src
+            if caption:
+                fm = QFontMetrics(ui_font(12, QFont.DemiBold))
+                caption = fm.elidedText(caption, Qt.ElideRight, self.CAPTION_MAX)
+                width += fm.horizontalAdvance(caption) + 14
+            self._caption = caption
+            size = QSize(int(width + 2 * self.PAD), self.HEIGHT + self.CARET + 2 * self.PAD)
+        if self.size() != size:
+            self.setFixedSize(size)
+        if not self._card and self._mask_key is not None:
+            self.clearMask()
+            self._mask_key = None
+
+    def _target_x(self):
+        half = self.width() / 2.0
+        margin = 4 - (0 if self._card else self.PAD)
+        lo = self._area.left() + margin + half
+        hi = self._area.right() - margin - half
+        return max(lo, min(float(self._anchor.x()), hi))
+
+    def _card_caret_x(self, window_x):
+        reach = self.CARD_RADIUS + 6
+        return clamp(self._anchor.x() - window_x, reach, self.width() - reach)
+
+    def _card_path(self, caret_x):
+        """The card's outline: rounded body plus the caret under the exact spot."""
+        body = QRectF(0, 0, self.width(), self.height() - self.CARET)
+        path = QPainterPath()
+        path.addRoundedRect(body, self.CARD_RADIUS, self.CARD_RADIUS)
+        caret = QPainterPath()
+        caret.moveTo(caret_x - 5.5, body.bottom() - 1.0)
+        caret.lineTo(caret_x, body.bottom() + self.CARET)
+        caret.lineTo(caret_x + 5.5, body.bottom() - 1.0)
+        caret.closeSubpath()
+        return path.united(caret)
+
+    def _update_mask(self, caret_x):
+        key = (self.width(), self.height(), int(round(caret_x)))
+        if key == self._mask_key:
+            return
+        self._mask_key = key
+        polygon = self._card_path(key[2]).toFillPolygon().toPolygon()
+        self.setMask(QRegion(polygon, Qt.WindingFill))
+
     def _place(self, *_):
         x = int(round(self._cx.value - self.width() / 2.0))
-        y = self._anchor.y() - self.height() + 2 + int(round((1.0 - clamp(self._rise.value, 0.0, 1.2)) * 7))
+        if self._card:
+            y = self.pill_bottom_for(self._anchor.y()) - (self.height() - self.CARET)
+            self._update_mask(self._card_caret_x(x))
+        else:
+            y = self._anchor.y() - self.height() + 2 + int(round((1.0 - clamp(self._rise.value, 0.0, 1.2)) * 7))
         if self.x() != x or self.y() != y:
             self.move(x, y)
         if self.isVisible():
@@ -798,10 +961,24 @@ class TimeBubble(QWidget):
 
     def _fade(self, value):
         if self.isVisible():
-            self.setWindowOpacity(clamp(value))
+            # the card stays fully opaque while it is wanted; only its fade-out is translucent
+            self.setWindowOpacity(1.0 if (self._card and self._want) else clamp(value))
         if value <= 0.001 and not self._want and self.isVisible():
             self.hide()
+            self._sheen_ticker.stop()
 
+    def _tick_sheen(self, now, _dt):
+        if not self.isVisible() or not self.loading():
+            return False
+        self._sheen = (now / self.SHEEN_S) % 1.0
+        self.update()
+        return True
+
+    def hideEvent(self, event):
+        self._sheen_ticker.stop()
+        super().hideEvent(event)
+
+    # ------------------------------------------------------------ painting
     def _caret(self, rect, cx):
         caret = QPainterPath()
         caret.moveTo(cx - 5.0, rect.bottom() - 0.5)
@@ -812,6 +989,9 @@ class TimeBubble(QWidget):
 
     def paintEvent(self, _):
         p = QPainter(self)
+        if self._card:
+            self._paint_card(p)
+            return
         p.setRenderHint(QPainter.Antialiasing)
         p.setRenderHint(QPainter.TextAntialiasing)
         rect = QRectF(self.PAD, self.PAD, self.width() - 2 * self.PAD, self.HEIGHT)
@@ -867,6 +1047,115 @@ class TimeBubble(QWidget):
         p.setPen(text_color)
         p.setFont(ui_font(12, QFont.Bold))
         p.drawText(rect, Qt.AlignCenter, self._text)
+
+    def _paint_card(self, p):
+        """Every visible pixel ends up with alpha 255 (see the class doc)."""
+        w, h = self.width(), self.height()
+        caret_x = self._card_caret_x(self.x())
+        outline = self._card_path(caret_x)
+        body = QRectF(0, 0, w, h - self.CARET)
+        # 1. the opaque body written straight into the pixels: alpha 255 exactly where the mask
+        #    lets the window show, alpha 0 everywhere else (same region, so no stray edge pixel)
+        shape = self.mask()
+        if shape.isEmpty():
+            shape = QRegion(outline.toFillPolygon().toPolygon(), Qt.WindingFill)
+        p.setCompositionMode(QPainter.CompositionMode_Source)
+        p.setRenderHint(QPainter.Antialiasing, False)
+        p.fillRect(self.rect(), self.CARD_BG)
+        p.setClipRegion(QRegion(self.rect()).subtracted(shape))
+        p.fillRect(self.rect(), QColor(0, 0, 0, 0))
+        p.setClipping(False)
+        p.setCompositionMode(QPainter.CompositionMode_SourceOver)
+        p.setOpacity(1.0)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        p.setRenderHint(QPainter.TextAntialiasing, True)
+        p.save()
+        p.setClipPath(outline)
+        # Liquid Glass hints, painted over the opaque body (so they stay opaque): a soft top sheen,
+        # a faint accent bloom and a thin light rim
+        sheen = QLinearGradient(0, 0, 0, body.height() * 0.55)
+        sheen.setColorAt(0.0, QColor(255, 255, 255, 20))
+        sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
+        p.fillRect(body, sheen)
+        bloom = QRadialGradient(QPointF(w * 0.5, body.bottom()), w * 0.75)
+        accent = col("accent", 0.10)
+        bloom.setColorAt(0.0, accent)
+        bloom.setColorAt(1.0, QColor(accent.red(), accent.green(), accent.blue(), 0))
+        p.fillRect(body, bloom)
+        p.restore()
+        p.setPen(QPen(QColor(255, 255, 255, 34), 1.0))
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(body.adjusted(0.5, 0.5, -0.5, -0.5), self.CARD_RADIUS - 0.5, self.CARD_RADIUS - 0.5)
+        p.setPen(Qt.NoPen)              # no rim line across the caret's root
+        p.setCompositionMode(QPainter.CompositionMode_Source)
+        p.fillRect(QRectF(caret_x - 4.5, body.bottom() - 1.6, 9.0, 1.6), self.CARD_BG)
+        p.setCompositionMode(QPainter.CompositionMode_SourceOver)
+
+        # 2. the picture: opaque backing, then the frame at full opacity (or the placeholder)
+        pic = QRectF(self.INSET, self.INSET, self.IMG_W, self.IMG_H)
+        pic_path = QPainterPath()
+        pic_path.addRoundedRect(pic, self.CARD_RADIUS - 4, self.CARD_RADIUS - 4)
+        p.save()
+        p.setClipPath(pic_path)
+        p.setCompositionMode(QPainter.CompositionMode_Source)
+        p.fillRect(pic, self.PIC_BG)
+        p.setCompositionMode(QPainter.CompositionMode_SourceOver)
+        p.setOpacity(1.0)
+        image = self._image
+        if image is not None:
+            scaled = QSizeF(image.width(), image.height())
+            scaled.scale(pic.size(), Qt.KeepAspectRatio)      # portrait / 4:3 pictures letterbox
+            target = QRectF(pic.center().x() - scaled.width() / 2.0, pic.center().y() - scaled.height() / 2.0,
+                            scaled.width(), scaled.height())
+            p.drawPixmap(target, image, QRectF(image.rect()))
+        else:
+            self._paint_placeholder(p, pic)
+        p.restore()
+        p.setPen(QPen(QColor(255, 255, 255, 30), 1.0))
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(pic.adjusted(0.5, 0.5, -0.5, -0.5), self.CARD_RADIUS - 4, self.CARD_RADIUS - 4)
+
+        # 3. the chapter (left) and the time (right): the only timestamp on screen
+        strip = QRectF(self.INSET + 4, pic.bottom() + 1, w - 2 * self.INSET - 8, self.STRIP)
+        tf = ui_font(12, QFont.Bold)
+        tw = QFontMetrics(tf).horizontalAdvance(self._text)
+        p.setFont(tf)
+        p.setPen(self.CARD_TEXT)
+        p.drawText(QRectF(strip.right() - tw, strip.top(), tw + 1, strip.height()), Qt.AlignVCenter | Qt.AlignRight, self._text)
+        if self._caption:
+            cf = ui_font(12, QFont.DemiBold)
+            p.setFont(cf)
+            p.setPen(self.CARD_MUTED)
+            room = int(strip.width() - tw - 10)
+            p.drawText(QRectF(strip.left(), strip.top(), room, strip.height()), Qt.AlignVCenter | Qt.AlignLeft,
+                       QFontMetrics(cf).elidedText(self._caption, Qt.ElideRight, room))
+
+    def _paint_placeholder(self, p, pic):
+        """Dark smoked glass with a faint accent glow and a soft sheen sweeping across (opaque)."""
+        base = QLinearGradient(pic.topLeft(), pic.bottomRight())
+        base.setColorAt(0.0, QColor(28, 30, 38))
+        base.setColorAt(1.0, QColor(12, 14, 20))
+        p.fillRect(pic, base)
+        glow = QRadialGradient(pic.center(), pic.width() * 0.55)
+        accent = col("accent", 0.16)
+        glow.setColorAt(0.0, accent)
+        glow.setColorAt(1.0, QColor(accent.red(), accent.green(), accent.blue(), 0))
+        p.fillRect(pic, glow)
+        band = pic.width() * 0.45
+        x = pic.left() - band + (pic.width() + 2 * band) * ease_out(self._sheen)
+        sheen = QLinearGradient(QPointF(x - band / 2.0, pic.top()), QPointF(x + band / 2.0, pic.bottom()))
+        sheen.setColorAt(0.0, QColor(255, 255, 255, 0))
+        sheen.setColorAt(0.5, QColor(255, 255, 255, 22))
+        sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
+        p.fillRect(pic, sheen)
+        r = 2.2                          # three quiet dots: "a frame is on its way"
+        p.setPen(Qt.NoPen)
+        for i in range(3):
+            phase = (self._sheen * 3.0 - i * 0.35) % 3.0
+            lit = max(0.0, 1.0 - abs(phase - 0.5) * 1.6)
+            p.setBrush(QColor(255, 255, 255, int(55 + 120 * lit)))
+            p.drawEllipse(QPointF(pic.center().x() + (i - 1) * 9.0, pic.center().y()), r, r)
 
 
 # ---------------------------------------------------------------- full screen progress hairline

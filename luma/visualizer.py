@@ -1,8 +1,9 @@
 """Beat-synced audio visualizer: a background spectrum analyzer and the circular equalizer widget.
 
-The analyzer decodes the track once in a worker thread (PyAV, or the ffmpeg command line as a
-fallback) and turns it into 60 frames of spectrum per second. The widget then only has to look
-up "what is playing right now", which keeps drawing cheap:
+The bars follow what is playing right now: luma.audiotap measures the sound inside libmpv (or,
+as a fallback, the Windows loopback) in log-spaced frequency bands, and LiveSpectrum turns
+those into auto-gained bars and a beat pulse, delayed to line up with the speakers. Nothing is
+decoded or downloaded a second time. Drawing stays cheap:
 
 * it rides the shared 60 Hz animation clock and every smoothing step is time-based, so the
   bars fall and rise at the same speed on a 60 Hz or a 144 Hz display and after a stall;
@@ -12,16 +13,9 @@ up "what is playing right now", which keeps drawing cheap:
   quietly drops to 30 repaints a second instead of starving the rest of the interface.
 """
 
-import importlib
-import importlib.util
 import math
 import os
-import shutil
-import subprocess
-import tempfile
-import threading
 import time
-import uuid
 
 import numpy as np
 from PyQt5.QtCore import QPointF, QRect, QRectF, Qt
@@ -49,373 +43,176 @@ except Exception:
     THEME_C = {}
 
 
-_MODULES = {}
-
-
-def _module(name):
-    """Import an optional heavy module the first time it is needed (None when it is missing)."""
-    if name not in _MODULES:
-        try:
-            _MODULES[name] = importlib.import_module(name)
-        except Exception:
-            _MODULES[name] = None
-    return _MODULES[name]
-
-
-def _available(name):
-    """True when `name` can be imported, without importing it (PyAV and yt-dlp are slow to load)."""
-    if _MODULES.get(name) is not None:
-        return True
-    try:
-        return importlib.util.find_spec(name) is not None
-    except Exception:
-        return False
-
-
 def _is_url(path):
     return str(path or "").strip().lower().startswith(("http://", "https://"))
 
 
-_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)   # no console flash for ffmpeg on Windows
+class LiveSpectrum:
+    """Turns live band levels (from luma.audiotap) into what the widget draws.
 
+    feed() is called for every audio frame the tap measured, in audio order. Each frame is
+    normalised at once and queued with the moment it will reach the speakers (stamp + lead), so
+    the bars move with the sound, not 0.2 s ahead of it. frame() is called by the widget's
+    animation clock and returns the bars due now.
 
-class _Job:
-    """One analysis run. Cancelling it also stops an ffmpeg process it may have started."""
+    * auto-gain: every band follows its own decaying rolling peak (and never sits more than
+      SPREAD_DB below the loudest band's), so quiet and loud tracks both fill 0.05 .. 1.0, and
+      bass, vocals and hi-hats each use the full height on their own;
+    * beats: bass energy (bands under BASS_HZ) above BEAT_RATIO x its rolling average is a kick;
+      the pulse jumps up with a fast attack (0.65) and falls back with a smooth decay (0.22);
+    * no signal (paused, silent, no source): a slow, subtle breathing instead of zeros.
+    """
 
-    def __init__(self):
-        self.cancelled = threading.Event()
-        self._lock = threading.Lock()
-        self._process = None
+    RANGE_DB = 30.0          # the height of a bar covers this many dB below the band's peak
+    SPREAD_DB = 24.0         # a band is never normalised to more than this below the loudest band
+    PEAK_FALL_DB = 5.0       # rolling peaks sink this much per second (quiet passages grow back)
+    FLOOR_DB = -72.0         # quieter than this is silence
+    BASS_HZ = 160.0
+    BEAT_RATIO = 1.35
+    BEAT_GAP = 0.11          # seconds: no two kicks closer than this
+    BEAT_HOLD = 0.06         # the pulse aims at 1.0 this long after a kick
+    BASS_AVG_TAU = 0.8       # seconds of the rolling bass average
+    ATTACK = 0.65            # per 60 Hz frame
+    DECAY = 0.22
+    MIN_LEVEL = 0.05
+    STALE = 0.35             # seconds without data before falling back to breathing
 
-    @property
-    def is_cancelled(self):
-        return self.cancelled.is_set()
+    def __init__(self, half_bars=36, centers=None):
+        from .audiotap import CENTERS, NAMED_RANGES
 
-    def attach(self, process):
-        with self._lock:
-            self._process = process
-        if self.is_cancelled:
-            self._kill()
-
-    def cancel(self):
-        self.cancelled.set()
-        self._kill()
-
-    def _kill(self):
-        with self._lock:
-            process = self._process
-        if process is not None:
-            try:
-                process.kill()
-            except Exception:
-                pass
-
-
-class AudioSpectrumAnalyzer:
-    """Real beat and frequency data for local files and YouTube audio.
-
-    `load_file` never blocks: it starts a worker thread and returns. Every run owns a `_Job`;
-    a newer `load_file` cancels the old job, and a cancelled job can never publish its result,
-    so a slow analysis of the previous track cannot overwrite the data of the current one."""
-
-    MAX_FILE_BYTES = 90 * 1024 * 1024
-    MAX_SECONDS = 1800
-
-    def __init__(self, half_bars=36, sample_rate=22050, fps=60):
         self.half_bars = half_bars
         self.num_bars = half_bars * 2
-        self.sample_rate = sample_rate
-        self.fps = fps
-        self.hop_size = sample_rate // fps
-        self.fft_size = 2048
-        self.has_decoder = _available("av") or (shutil.which("ffmpeg") is not None)
-        self._lock = threading.Lock()
-        self._job = None
-        self._state = None      # (frames, bass) published once, as one object
-        self._thread = None
+        self.centers = list(centers or CENTERS)
+        self.lead = 0.22
+        self.source = ""                  # "mpv", "loopback" or "" (nothing feeding it)
+        n = len(self.centers)
+        # each drawn bar reads two neighbouring bands (log-frequency interpolation)
+        self._bar_map = []
+        for i in range(half_bars):
+            pos = (i / float(max(1, half_bars - 1))) * (n - 1)
+            j = min(n - 2, int(pos))
+            self._bar_map.append((j, pos - j))
+        self._bass_idx = [i for i, f in enumerate(self.centers) if f < self.BASS_HZ] or [0]
+        self._named = []
+        for _name, f0, f1 in NAMED_RANGES:
+            idx = [i for i, f in enumerate(self.centers) if f0 <= f < f1]
+            self._named.append(idx or [min(range(n), key=lambda i: abs(math.log(self.centers[i] / math.sqrt(f0 * f1))))])
+        self.reset()
 
-    # -- results (read-only views kept for compatibility)
-    @property
-    def frames(self):
-        state = self._state
-        return state[0] if state else None
+    # -- state
+    def reset(self):
+        n = len(self.centers)
+        self._queue = []                       # [(due, values, bass_level, beat)]
+        self._peak = [self.FLOOR_DB] * n
+        self._last_stamp = None
+        self._last_feed = -1e9
+        self._bass_avg = 0.0
+        self._prev_bass = 0.0
+        self._last_beat = -1e9
+        self._beat_until = -1e9
+        self.bands = [self.MIN_LEVEL] * n
+        self.spectrum_bands = [self.MIN_LEVEL] * len(self._named)
+        self.bass_level = 0.0
+        self.beat_pulse = 0.0
+        self._current = (list(self.bands), 0.0)
+
+    def clear(self):
+        self.reset()
+
+    def shutdown(self):
+        self.reset()
+
+    def live(self, now=None):
+        now = time.perf_counter() if now is None else now
+        return now - self._last_feed < self.STALE + self.lead
+
+    # -- input (audio order)
+    def feed(self, levels, stamp):
+        n = len(self.centers)
+        if len(levels) != n:
+            return
+        dt = 0.05 if self._last_stamp is None else min(0.25, max(0.004, stamp - self._last_stamp))
+        self._last_stamp = stamp
+        self._last_feed = stamp
+        fall = self.PEAK_FALL_DB * dt
+        dbs = []
+        for i, amp in enumerate(levels):
+            db = 20.0 * math.log10(amp) if amp > 1e-9 else -180.0
+            dbs.append(db)
+            self._peak[i] = max(db, self._peak[i] - fall, self.FLOOR_DB)
+        loudest = max(self._peak)
+        values = []
+        if loudest <= self.FLOOR_DB + 1.0:
+            values = [self.MIN_LEVEL] * n           # silence: nothing to normalise against
+        else:
+            for i, db in enumerate(dbs):
+                ref = max(self._peak[i], loudest - self.SPREAD_DB)
+                k = (db - (ref - self.RANGE_DB)) / self.RANGE_DB
+                k = k if k > 0.0 else 0.0
+                values.append(max(self.MIN_LEVEL, min(1.0, k ** 1.25)))
+        # beats: bass power against its own rolling average
+        energy = sum(levels[i] * levels[i] for i in self._bass_idx)
+        beat = (energy > self._bass_avg * self.BEAT_RATIO and energy > self._prev_bass
+                and energy > 10.0 ** (self.FLOOR_DB / 10.0) and stamp - self._last_beat >= self.BEAT_GAP)
+        if beat:
+            self._last_beat = stamp
+        self._bass_avg += (energy - self._bass_avg) * (1.0 - math.exp(-dt / self.BASS_AVG_TAU))
+        self._prev_bass = energy
+        bass_level = sum(values[i] for i in self._bass_idx) / float(len(self._bass_idx))
+        self._queue.append((stamp + self.lead, values, bass_level, beat))
+        if len(self._queue) > 200:          # nobody is drawing (hidden): keep it bounded
+            del self._queue[:-50]
+
+    # -- output (animation clock)
+    def frame(self, now, dt, playing):
+        """(bars as a mirrored numpy array, bass 0..1 for the glow, True when a kick lands now)."""
+        fired = False
+        due = None
+        queue = self._queue
+        while queue and queue[0][0] <= now:
+            due = queue.pop(0)
+            if due[3]:
+                fired = True
+        if due is not None:
+            self._current = (due[1], due[2])
+        if fired:
+            self._beat_until = now + self.BEAT_HOLD
+        live = playing and self.live(now)
+        if live:
+            values, bass = self._current
+        else:
+            values, bass = self._breathing(now), 0.0
+            fired = False
+        self.bands = values
+        self.bass_level = bass
+        self.spectrum_bands = [sum(values[i] for i in idx) / float(len(idx)) for idx in self._named]
+        # the beat pulse: fast attack, smooth decay (frame-rate independent)
+        target = 1.0 if (live and now < self._beat_until) else 0.0
+        alpha = self.ATTACK if target > self.beat_pulse else self.DECAY
+        a = 1.0 - (1.0 - alpha) ** max(0.25, dt * 60.0)
+        self.beat_pulse += (target - self.beat_pulse) * a
+        half = np.empty(self.half_bars, dtype=np.float32)
+        for k, (j, frac) in enumerate(self._bar_map):
+            half[k] = values[j] + (values[j + 1] - values[j]) * frac
+        return np.concatenate([half, half[::-1]]), bass, fired
+
+    def _breathing(self, now):
+        """Paused or silent: a slow swell low on the scale, no beat."""
+        n = len(self.centers)
+        swell = 0.5 + 0.5 * math.sin(now * 1.3)
+        return [self.MIN_LEVEL + 0.045 * swell * (0.6 + 0.4 * math.sin(now * 0.7 + i * 0.42)) for i in range(n)]
+
+    # -- compatibility with the old offline analyzer's API
+    def load_file(self, _path):
+        self.reset()
 
     @property
-    def bass_energy(self):
-        state = self._state
-        return state[1] if state else None
+    def has_decoder(self):
+        return True
 
     @property
     def ready(self):
-        return self._state is not None
-
-    # -- control
-    def clear(self):
-        """Forget the current track: cancel the running analysis and drop its data."""
-        with self._lock:
-            job, self._job, self._state = self._job, None, None
-        if job is not None:
-            job.cancel()
-
-    def load_file(self, file_path):
-        self.clear()
-        if not file_path or not self.has_decoder:
-            return
-        if _is_url(file_path):
-            if not _available("yt_dlp"):
-                return
-        else:
-            if not os.path.exists(file_path):
-                return
-            try:
-                if os.path.getsize(file_path) > self.MAX_FILE_BYTES:
-                    return
-            except OSError:
-                pass
-        job = _Job()
-        with self._lock:
-            self._job = job
-        thread = threading.Thread(target=self._extract_fft, args=(job, file_path), daemon=True, name="luma-spectrum")
-        self._thread = thread
-        thread.start()
-
-    def shutdown(self, timeout=1.0):
-        """Stop for good: cancel the job and give the worker a moment to remove its temp files."""
-        self.clear()
-        thread = self._thread
-        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
-            thread.join(timeout)
-
-    # -- worker side
-    def _download_yt_audio_temp(self, job, page_url):
-        """Fetch a small audio-only file of a YouTube video into the temp folder (avoids 403s)."""
-        yt_dlp = _module("yt_dlp")
-        if yt_dlp is None:
-            return None
-
-        token = uuid.uuid4().hex[:10]
-        tmp_dir = tempfile.gettempdir()
-        prefix = "luma_yt_vis_%s" % token
-        out_tmpl = os.path.join(tmp_dir, prefix + ".%(ext)s")
-
-        def _progress_hook(_status):
-            if job.is_cancelled:
-                raise RuntimeError("Cancelled")
-
-        try:
-            # 1. look at duration / live status first
-            info_opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "skip_download": True}
-            with yt_dlp.YoutubeDL(info_opts) as ydl:
-                info = ydl.extract_info(page_url, download=False)
-            if not info or job.is_cancelled:
-                return None
-            if "entries" in info and info["entries"]:
-                info = info["entries"][0]
-            if info.get("is_live"):
-                return None
-            duration = info.get("duration") or 0
-            if duration and duration > self.MAX_SECONDS:   # skip streams over 30 minutes
-                return None
-
-            # 2. a very small audio stream (about 1 MB) is plenty for spectrum analysis
-            dl_opts = {
-                "format": "worstaudio[ext=m4a]/worstaudio[ext=webm]/worstaudio/bestaudio[abr<=96]/bestaudio",
-                "outtmpl": out_tmpl,
-                "quiet": True,
-                "no_warnings": True,
-                "noplaylist": True,
-                "noprogress": True,
-                "retries": 2,
-                "fragment_retries": 2,
-                "progress_hooks": [_progress_hook],
-            }
-            with yt_dlp.YoutubeDL(dl_opts) as ydl:
-                ydl.download([page_url])
-
-            if job.is_cancelled:
-                self._cleanup_temp_prefix(tmp_dir, prefix)
-                return None
-
-            for name in os.listdir(tmp_dir):
-                if name.startswith(prefix) and not name.endswith(".part"):
-                    full_path = os.path.join(tmp_dir, name)
-                    if os.path.isfile(full_path) and os.path.getsize(full_path) > 0:
-                        return full_path
-        except Exception:
-            pass
-        self._cleanup_temp_prefix(tmp_dir, prefix)
-        return None
-
-    @staticmethod
-    def _cleanup_temp_prefix(folder, prefix):
-        try:
-            for name in os.listdir(folder):
-                if name.startswith(prefix):
-                    try:
-                        os.remove(os.path.join(folder, name))
-                    except OSError:
-                        pass
-        except OSError:
-            pass
-
-    def _decode_local_file(self, job, local_path):
-        """Mono float32 samples at `sample_rate`, or None."""
-        av = _module("av")
-        if av is not None:
-            container = None
-            try:
-                container = av.open(local_path)
-                stream = next((s for s in container.streams if s.type == "audio"), None)
-                if stream is None:
-                    return None
-                if container.duration and container.duration > self.MAX_SECONDS * 1_000_000:
-                    return None
-
-                resampler = av.AudioResampler(format="fltp", layout="mono", rate=self.sample_rate)
-                chunks = []
-
-                def collect(frames):
-                    if frames is None:
-                        return
-                    if not isinstance(frames, list):
-                        frames = [frames]
-                    for frame in frames:
-                        arr = frame.to_ndarray()
-                        if arr.ndim > 1:
-                            arr = arr[0]
-                        if arr.size > 0:
-                            chunks.append(arr.astype(np.float32, copy=True))
-
-                for frame in container.decode(stream):
-                    if job.is_cancelled:
-                        return None
-                    collect(resampler.resample(frame))
-                collect(resampler.resample(None))
-                if chunks:
-                    return np.concatenate(chunks)
-            except Exception:
-                pass
-            finally:
-                if container is not None:
-                    try:
-                        container.close()
-                    except Exception:
-                        pass
-            if job.is_cancelled:
-                return None
-
-        # fallback: the ffmpeg command line
-        if shutil.which("ffmpeg") is not None:
-            cmd = ["ffmpeg", "-v", "quiet", "-i", local_path, "-ac", "1", "-ar", str(self.sample_rate), "-f", "s16le", "-"]
-            try:
-                process = subprocess.Popen(
-                    cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
-                    creationflags=_NO_WINDOW,
-                )
-                job.attach(process)
-                raw_bytes, _ = process.communicate()
-                if raw_bytes and not job.is_cancelled:
-                    return np.frombuffer(raw_bytes, dtype=np.int16).astype(np.float32) / 32768.0
-            except Exception:
-                pass
-        return None
-
-    def _extract_fft(self, job, file_path):
-        temp_file = None
-        try:
-            target_path = file_path
-            if _is_url(file_path):
-                temp_file = self._download_yt_audio_temp(job, file_path)
-                if job.is_cancelled or not temp_file:
-                    return
-                target_path = temp_file
-
-            samples = self._decode_local_file(job, target_path)
-            if job.is_cancelled or samples is None or len(samples) < self.fft_size:
-                return
-
-            window = np.hanning(self.fft_size).astype(np.float32)
-            freqs = np.fft.rfftfreq(self.fft_size, d=1.0 / self.sample_rate)
-            bin_hz = self.sample_rate / float(self.fft_size)
-
-            bin_edges = np.geomspace(35.0, 11000.0, self.half_bars + 1)
-            bin_indices = []
-            for band in range(self.half_bars):
-                idxs = np.where((freqs >= bin_edges[band]) & (freqs < bin_edges[band + 1]))[0]
-                if len(idxs) == 0:
-                    center = 0.5 * (bin_edges[band] + bin_edges[band + 1])
-                    nearest = min(len(freqs) - 1, max(1, int(round(center / bin_hz))))
-                    idxs = np.array([nearest], dtype=np.int64)
-                bin_indices.append(idxs)
-
-            starts = np.arange(0, len(samples) - self.fft_size, self.hop_size)
-            total_frames = len(starts)
-            if total_frames <= 0:
-                return
-
-            raw_bands = np.zeros((total_frames, self.half_bars), dtype=np.float32)
-            fft_offsets = np.arange(self.fft_size)[None, :]
-            batch_size = 512   # small batches: cancellable within a few milliseconds
-
-            for first in range(0, total_frames, batch_size):
-                if job.is_cancelled:
-                    return
-                last = min(total_frames, first + batch_size)
-                idx_mat = starts[first:last, None] + fft_offsets
-                chunk = samples[idx_mat] * window
-                mag = np.abs(np.fft.rfft(chunk, axis=1))
-                for band, idxs in enumerate(bin_indices):
-                    raw_bands[first:last, band] = np.mean(mag[:, idxs], axis=1)
-
-            freq_tilt = np.linspace(0.85, 2.5, self.half_bars, dtype=np.float32)
-            raw_bands = np.log1p(raw_bands * 18.0) * freq_tilt
-
-            p96 = np.maximum(np.percentile(raw_bands, 96, axis=0), 1e-4)
-            norm_half = np.clip(raw_bands / p96, 0.0, 1.35)
-            norm_half = np.clip(np.power(norm_half, 1.45), 0.02, 1.0)
-
-            bass = np.ascontiguousarray(np.mean(norm_half[:, :5], axis=1), dtype=np.float32)
-            mirrored = np.ascontiguousarray(np.concatenate([norm_half, norm_half[:, ::-1]], axis=1), dtype=np.float32)
-
-            with self._lock:
-                if self._job is job and not job.is_cancelled:
-                    self._state = (mirrored, bass)   # one assignment: readers never see half of it
-        except Exception:
-            pass
-        finally:
-            if temp_file and os.path.exists(temp_file):
-                try:
-                    os.remove(temp_file)
-                except OSError:
-                    pass
-
-    # -- lookup
-    def get_state_at(self, time_sec, is_playing=True):
-        """(bars, bass) for a moment of the track; between two analysis frames it interpolates."""
-        if not is_playing:
-            return np.zeros(self.num_bars, dtype=np.float32), 0.0
-
-        state = self._state
-        if state is not None:
-            frames, bass = state
-            pos = max(0.0, time_sec) * self.fps
-            idx = int(pos)
-            count = len(frames)
-            if idx < count - 1:
-                frac = pos - idx
-                a, b = frames[idx], frames[idx + 1]
-                return a + (b - a) * frac, float(bass[idx] + (bass[idx + 1] - bass[idx]) * frac)
-            if idx < count:
-                return frames[idx], float(bass[idx])
-
-        # no analysis yet (or no decoder): a calm symmetrical pulse
-        t = time.time() * 5.2
-        i = np.arange(self.half_bars, dtype=np.float32)
-        half = 0.28 + 0.26 * np.sin(i * 0.45 + t) * np.cos(i * 0.22 - t * 0.65)
-        half = np.clip(half, 0.08, 0.65).astype(np.float32)
-        wave = np.concatenate([half, half[::-1]])
-        pulse = 0.22 + 0.14 * math.sin(t * 1.5)
-        return wave, pulse
+        return self.live()
 
 
 class AudioVisualizerWidget(QWidget):
@@ -440,7 +237,7 @@ class AudioVisualizerWidget(QWidget):
         super().__init__(parent)
         self.half_bars = half_bars
         self.num_bars = half_bars * 2
-        self.analyzer = AudioSpectrumAnalyzer(half_bars=half_bars, fps=60)
+        self.analyzer = LiveSpectrum(half_bars=half_bars)
 
         self.bars = np.zeros(self.num_bars, dtype=np.float32)
         self.peaks = np.zeros(self.num_bars, dtype=np.float32)
@@ -451,10 +248,8 @@ class AudioVisualizerWidget(QWidget):
         self.layout_mode = "radial"     # what is drawn: radial circle / spectrum bars / aurora wave
         self._wave_phase = 0.0
         self._track_title = "No Audio Playing"
-        self._track_subtitle = (
-            "LUMA AUDIO ENGINE" if self.analyzer.has_decoder
-            else "INSTALL 'av' (pip install av) FOR LIVE BEAT SYNC"
-        )
+        self._track_subtitle = "LUMA AUDIO ENGINE"
+        self._breath_frame = 0
 
         self._is_playing = False
         self._anchor_media_time = 0.0
@@ -564,6 +359,36 @@ class AudioVisualizerWidget(QWidget):
         self.analyzer.load_file(file_path)
         self.update()
 
+    # -- live audio (luma.audiotap): band levels of what is playing right now
+    def feed_audio(self, levels, stamp):
+        self.analyzer.feed(levels, stamp)
+        if self._is_playing:
+            self._wake()
+
+    def set_audio_source(self, kind, lead):
+        """kind: "mpv" (Luma's own audio), "loopback" (everything the PC plays) or ""."""
+        self.analyzer.source = kind
+        self.analyzer.lead = max(0.0, float(lead))
+        label = {"mpv": "LIVE  ·  LUMA AUDIO ENGINE", "loopback": "LIVE  ·  SYSTEM AUDIO"}.get(kind, "LUMA AUDIO ENGINE")
+        if label != self._track_subtitle:
+            self._track_subtitle = label
+            self._text_key = None
+            self.update()
+
+    @property
+    def spectrum_bands(self):
+        """Sub-Bass, Bass, Low-Mid, Mid, High-Mid, Treble (0.05 .. 1.0)."""
+        return list(self.analyzer.spectrum_bands)
+
+    @property
+    def beat_pulse(self):
+        return self.analyzer.beat_pulse
+
+    @property
+    def beat_level(self):
+        """Read by the full screen bar's beat-synced rim."""
+        return max(self.analyzer.beat_pulse, 0.6 * self._bass_smooth)
+
     def update_playback_state(self, is_playing, time_pos_sec, speed=1.0):
         """Called with every position report of the player.
 
@@ -581,8 +406,8 @@ class AudioVisualizerWidget(QWidget):
         self._anchor_media_time = position
         self._anchor_wall_time = now
         self._speed = speed
-        if self._is_playing:
-            self._wake()
+        if self._is_playing or self.isVisible():
+            self._wake()      # paused: the bars settle into a slow breathing
 
     def stop_visualizer(self):
         self._is_playing = False
@@ -621,8 +446,7 @@ class AudioVisualizerWidget(QWidget):
             self.reveal.spring(1.0, 0.50, 1.0)
         else:
             self.reveal.set(1.0)
-        if self._is_playing or self._bars_alive():
-            self._wake()
+        self._wake()     # playing: live bars; paused: the slow breathing
 
     def hideEvent(self, event):
         self._ticker.stop()
@@ -642,7 +466,10 @@ class AudioVisualizerWidget(QWidget):
             return False
         dt = min(0.1, max(0.0005, dt))
         wall = time.perf_counter()
-        target, raw_bass = self.analyzer.get_state_at(self._current_sync_time(wall), self._is_playing)
+        target, raw_bass, kick = self.analyzer.frame(wall, dt, self._is_playing)
+        live = self._is_playing and self.analyzer.live(wall)
+        pulse = self.analyzer.beat_pulse
+        raw_bass = max(0.7 * raw_bass, pulse)     # the glow / ring follow the bass and jump on kicks
 
         old_bars, old_bass = self.bars, self._bass_smooth
         rise = 1.0 - math.exp(-self.RISE_RATE * dt)
@@ -658,8 +485,8 @@ class AudioVisualizerWidget(QWidget):
 
         if self._ring_cooldown > 0.0:
             self._ring_cooldown -= dt
-        elif self._is_playing and raw_bass > 0.48 and raw_bass > self._bass_avg * 1.15:
-            self.rings.append([0.0, 210.0])
+        if kick and live and self._ring_cooldown <= 0.0:
+            self.rings.append([0.0, 120.0 + 110.0 * clamp(self.analyzer.bass_level + 0.3)])
             self._ring_cooldown = self.RING_GAP
 
         style = self.vis_style
@@ -673,20 +500,20 @@ class AudioVisualizerWidget(QWidget):
                     alive.append([offset + speed_px * dt, alpha])
             self.rings = alive
 
-        idle = (not self._is_playing and float(self.bars.max()) < 0.01
-                and self._bass_smooth < 0.01 and not self.rings)
-
         moved = bool(self.rings) or abs(self._bass_smooth - old_bass) > 0.0015 \
             or float(np.abs(self.bars - old_bars).max()) > 0.0015
-        if self.layout_mode == "wave" and self._is_playing:
-            self._wave_phase += dt * (0.9 + 2.4 * self._bass_smooth)
+        if self.layout_mode == "wave":
+            self._wave_phase += dt * ((0.9 + 2.4 * self._bass_smooth) if live else 0.25)
             moved = True
         self._frame_no += 1
-        if moved or idle:
-            if not (self._lite and (self._frame_no & 1)):
-                self.update(self._dirty())
-        if idle:
-            return False
+        if not live:
+            # breathing (paused / silent / no source): a slow swell does not need 60 repaints a
+            # second; every third frame keeps a weak PC cool
+            self._breath_frame += 1
+            if self._breath_frame % 3:
+                return True
+        if moved and not (self._lite and (self._frame_no & 1)):
+            self.update(self._dirty())
         return True
 
     def _dirty(self):

@@ -88,16 +88,27 @@ class SubtitleMixin:
             self.sub_strip.set_html(self.track.text(index))
 
     def change_sub_delay(self, delta):
-        if self.track is None:
-            self.toast("Load a subtitle file first")
+        """Shift the subtitles by `delta` ms (None resets). Works for loaded files and YouTube
+        captions (drawn by Luma) and for embedded tracks (drawn by mpv) alike."""
+        embedded = bool(getattr(self, "_embedded_sub_active", lambda: False)())
+        if self.track is None and not embedded:
+            self.toast("Load a subtitle file first", "cc")
             return
-        self.sub_delay = 0 if delta is None else self.sub_delay + delta
+        self.sub_delay = 0 if delta is None else int(round(self.sub_delay + delta))
         self._shown_cue = UNSET
         self.update_subtitle(self.media_player.position())
+        if hasattr(self.media_player, "setSubDelay"):
+            self.media_player.setSubDelay(self.sub_delay)
         if self.sub_delay == 0:
-            self.toast("Subtitle timing reset", "cc")
+            self.toast("Subtitle delay: 0.0s" + (" (reset)" if delta is None else ""), "cc")
         else:
-            self.toast("Subtitles %s by %.1f s" % ("later" if self.sub_delay > 0 else "earlier", abs(self.sub_delay) / 1000.0), "cc")
+            self.toast("Subtitle delay: %+.1fs" % (self.sub_delay / 1000.0), "cc")
+
+    def nudge_sub_delay(self, delta):
+        self.change_sub_delay(delta)
+
+    def reset_sub_delay(self):
+        self.change_sub_delay(None)
 
     def change_sub_size(self, step):
         if self.track is None:
